@@ -111,6 +111,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, x, y, width, height) = borderless(parent, style, (x, y, width, height));
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -137,6 +138,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, x, y, width, height) = borderless(parent, style, (x, y, width, height));
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -145,6 +147,28 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+/// `VICTORY_BORDERLESS=1`: a top-level window of the title is made a
+/// borderless window over the whole primary screen (`WS_POPUP`, the screen's
+/// size, the taskbar covered), what a PC game calls borderless full screen;
+/// the swap chain stretches what the title renders to it. Driver features
+/// that only act on full-screen games take it for one (AMD Fluid Motion
+/// Frames did not act on the framed window). Unset or anything else: the
+/// title's own style, fitted to the work area ([`fit`]).
+fn borderless(parent: HWND, style: u32, at: (i32, i32, i32, i32)) -> (u32, i32, i32, i32, i32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_BORDERLESS").is_ok_and(|v| v.trim() == "1"));
+    if !on || !parent.is_null() || style & wm::WS_CHILD != 0 {
+        return (style, at.0, at.1, at.2, at.3);
+    }
+    // SAFETY: plain queries of the primary screen's size.
+    let (width, height) = unsafe { (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)) };
+    if width <= 0 || height <= 0 {
+        return (style, at.0, at.1, at.2, at.3);
+    }
+    tracing::info!(width, height, "the title's window is borderless over the whole screen (VICTORY_BORDERLESS)");
+    (wm::WS_POPUP | (style & wm::WS_VISIBLE), 0, 0, width, height)
 }
 
 /// A console title sizes its window to its render target (

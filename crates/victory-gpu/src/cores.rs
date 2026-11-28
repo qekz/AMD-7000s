@@ -117,6 +117,37 @@ fn fast_by_class(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// `VICTORY_HELPER_PRIORITY=1`: the threads a frame waits for one by one
+/// ([`keep_on_fast_cores`]: the heaps' records, the relay, the work beside)
+/// and those they share their work with ([`keep_helper_on_fast_cores`]: the
+/// landing's and the wide refreshes' helpers) run "above normal", as the
+/// submitting thread already does (`queue::behind`). The many that work
+/// ahead of what a frame waits for ([`keep_many_on_fast_cores`]: the list
+/// translators) keep their priority: raised, all eight of them would take
+/// the cores from the title's own threads.
+///
+/// Measured (timeline of three times four frames, Ryzen 7 9800X3D with SMT,
+/// 2026-11-26): on the chain each present came out of, 2.8 to 5.2 ms a frame
+/// were threads of ours woken and not running yet (victory-wide, -records,
+/// -land, -views, -heap-sync), as many of the card's idle time, among some
+/// sixty threads at "normal" on sixteen processors. Unset or anything else:
+/// their priority stays as it was.
+fn helper_priority(what: &str, from: u32) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_HELPER_PRIORITY").is_ok_and(|v| v.trim() == "1"));
+    // The descriptor pools ask as "many" but work in short bursts a frame
+    // waits for (on the chain: records 2.9 ms, views 3.5 ms in one frame).
+    let pool = what == "victory-records" || what == "victory-views";
+    if !on || (from > 2 && !pool) {
+        return;
+    }
+    // SAFETY: this thread's own priority.
+    let set = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } != 0;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!(what, set, "threads on a frame's chain run above normal (VICTORY_HELPER_PRIORITY)"));
+}
+
 /// The sets on the largest last-level cache (`l3`: bytes by set id), if
 /// another one is smaller and the largest serves at least eight sets.
 fn fast_by_cache(sets: &[(u32, u8, u8)], l3: &[(u32, u32)]) -> Vec<u32> {
@@ -250,6 +281,7 @@ fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
     };
+    helper_priority(what, from);
     if stage() < from {
         return;
     }

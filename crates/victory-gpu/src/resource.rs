@@ -399,6 +399,20 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether title texture `this` can have a colour twin at all
+/// ([`twin_texture`]: depth with unordered access), from its description
+/// alone: no lock, no count of references. Asked for every texture a draw
+/// samples, by every translating thread (2026-11-27).
+#[cfg(windows)]
+pub(crate) fn may_have_twin(this: This) -> bool {
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER && r.desc.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
+}
+
 /// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
@@ -1220,6 +1234,10 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Changes (to a number never used before, [`next_made`]) whenever
+    /// `made` does: what a translating thread remembers of `made`
+    /// ([`with_host_copy`]) holds while this stays.
+    made_at: std::sync::atomic::AtomicU64,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1276,12 +1294,62 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// The share of the card's local VRAM budget in use, in percent (cached for
+/// a tenth of a second via [`crate::host::now_ms`]).
+#[cfg(windows)]
+fn video_memory_percent() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = crate::host::now_ms() / 100 + 1;
+    let last = LAST.load(Relaxed);
+    if last >> 8 == tenth {
+        return last & 0xff;
+    }
+    let pct = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
+        .unwrap_or(0);
+    LAST.store((tenth << 8) | pct, Relaxed);
+    pct
+}
+
+/// How many of a streamed placed 2D texture's largest mips to skip so no side
+/// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
+/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
+/// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
+#[cfg(windows)]
+fn over_cap(desc: &ResourceDesc) -> u32 {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    if set == Some(0) {
+        return 0;
+    }
+    let max = set.unwrap_or_else(|| match video_memory_percent() {
+        0..92 => 1024,
+        92..97 => 512,
+        _ => 256,
+    });
+    let mut skip = 0u32;
+    while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
+        if skip + 1 >= u32::from(desc.mip_levels) {
+            break;
+        }
+        skip += 1;
+    }
+    skip
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
-/// host can have as a texture's level 0 ([`read_from`]; block-compressed
-/// formats in whole blocks).
+/// host can have as a texture's level 0 ([`read_from`], [`over_cap`];
+/// block-compressed formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    let first = first.max(over_cap(desc));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1401,8 +1469,94 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        r.host.made_at.store(next_made(), std::sync::atomic::Ordering::Release);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// A number for [`Hosted::made_at`] that no texture had before.
+#[cfg(windows)]
+fn next_made() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The host copies this thread asked for since [`remember_copies`]
+    /// began, by title texture, with their [`Hosted::made_at`]; `None`: the
+    /// thread remembers none (and asks every time, as before).
+    static COPIES: std::cell::RefCell<Option<std::collections::HashMap<usize, (u64, std::sync::Arc<HostTexture>), std::hash::BuildHasherDefault<crate::host::AddressHash>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// From here on until [`forget_copies`] this thread remembers the host
+/// copies it asked for ([`with_host_copy`]). For the translating threads,
+/// around a part of a list: a list asks for the same textures in draw
+/// after draw, and each [`hosted`] takes the texture's own lock and counts
+/// a reference on lines every thread that samples it takes from the
+/// others (2026-11-27). What is remembered holds the copies only until
+/// [`forget_copies`], while the list holds them anyway.
+#[cfg(windows)]
+pub(crate) fn remember_copies() {
+    COPIES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_none() {
+            *c = Some(Default::default());
+        }
+    });
+}
+
+/// See [`remember_copies`]: what was remembered let go.
+#[cfg(windows)]
+pub(crate) fn forget_copies() {
+    // (Taken out first: dropping a copy may ask for others.)
+    let gone = COPIES.with(|c| c.borrow_mut().take());
+    drop(gone);
+}
+
+/// Whether [`with_host_copy`] remembers copies on this thread
+/// (`VICTORY_REMEMBER_COPIES=0`: never, as before).
+#[cfg(windows)]
+fn remembers() -> bool {
+    crate::toggled!("VICTORY_REMEMBER_COPIES")
+}
+
+/// `f` with title texture `this`'s host copy, made if it is not
+/// ([`host_copy`]), without counting a reference where the thread
+/// remembers it ([`remember_copies`]) and it did not change since.
+#[cfg(windows)]
+pub(crate) fn with_host_copy<R>(this: This, f: impl FnOnce(&std::sync::Arc<HostTexture>) -> R) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let at = r.host.made_at.load(std::sync::atomic::Ordering::Acquire);
+    let key = this as usize;
+    let mut f = Some(f);
+    let hit = COPIES.with(|c| {
+        let c = c.borrow();
+        let (when, copy) = c.as_ref()?.get(&key)?;
+        (*when == at).then(|| (f.take().expect("once"))(copy))
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let copy = host_copy(this)?;
+    let result = (f.take().expect("once"))(&copy);
+    if remembers() {
+        // (`made_at` as it was before the copy was asked for: if it changed
+        // in between, the next ask finds it changed and asks again.)
+        COPIES.with(|c| {
+            if let Some(c) = c.borrow_mut().as_mut() {
+                c.insert(key, (at, copy));
+            }
+        });
+    }
+    Some(result)
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1617,15 +1771,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // pick by index among them.
         let mut base = 0;
         let mut prefill = None;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
-            }
+            base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
             // The store has its larger levels: made whole at once.
-            if base > 0
+            if over_cap(&r.desc) == 0
+                && base > 0
                 && tiled.is_none()
                 && let Some(found) = stored_levels(r, first)
             {
@@ -1677,6 +1830,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        r.host.made_at.store(next_made(), std::sync::atomic::Ordering::Release);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2155,6 +2309,7 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.made_at.store(next_made(), std::sync::atomic::Ordering::Release);
                 made.take()
             } else {
                 None
@@ -2626,6 +2781,7 @@ pub(crate) fn first_shown(this: This) -> Option<u32> {
 /// A host copy made without memory of its own (`crate::tiles`), as a
 /// submission-time step of a list holds it.
 #[cfg(windows)]
+#[derive(Clone)]
 pub(crate) struct OnDemand(std::sync::Arc<HostTexture>);
 
 // SAFETY: the host texture is named only in queue calls, which any thread
@@ -2735,6 +2891,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            made_at: std::sync::atomic::AtomicU64::new(next_made()),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+mod brlock;
 #[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
@@ -30,6 +31,16 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+
+/// mimalloc in place of the Windows heap as the process's allocator, where
+/// the diagnostics build's counting allocator ([`copystat`]) is not: over
+/// five million small blocks of ours alive in a run (2026-11-27 22:15), most
+/// made and freed by the translating threads at once. `VICTORY_*` switches
+/// cannot turn it off (an allocator is chosen before anything runs). From
+/// Op-lite e5e7120 (with fat LTO: about -5 ms a frame in busy scenes there).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -39,6 +50,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
+pub mod external;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -55,6 +68,10 @@ mod port;
 mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;
+#[cfg(windows)]
+mod port_journal;
+#[cfg(windows)]
+mod port_rt;
 #[cfg(windows)]
 mod land;
 pub mod list;
@@ -105,9 +122,18 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod wcskip; // VICTORY_SKIP_WC_BACK=1 (off), VICTORY_SKIP_WC_MIN_KB=1024
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{early as host_early, on_failure, prepare as prepare_host};
+
+/// The title reserved `[at, at + size)` asking for protection `protect`,
+/// the console's bits included: for `VICTORY_SKIP_WC_BACK` (`wcskip`).
+#[cfg(windows)]
+pub fn title_memory_reserved(at: usize, size: usize, protect: u32) {
+    wcskip::reserved(at, size, protect);
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -133,4 +159,10 @@ pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
+};
+// (`VICTORY_SOFT_VIEWS`) Views of the page-mapping copies kept in the runtime's books alone.
+#[cfg(windows)]
+pub use watch::{
+    SOFT_BY_OUR_FAULT, SOFT_BY_OUR_WRITE, SOFT_BY_TITLE_CALL, SOFT_BY_TITLE_FAULT, SoftViews, soft_make_real,
+    soft_view_counts, soft_view_gone, soft_view_noted, soft_view_real, soft_view_would, use_soft_views,
 };

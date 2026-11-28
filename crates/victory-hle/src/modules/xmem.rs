@@ -91,6 +91,10 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // (`VICTORY_SOFT_VIEWS`) The host acts on what it has mapped there.
+    if !base.is_null() {
+        soft::title_asks(base as usize, size);
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -180,6 +184,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // A new reservation, with what the title asked for (`VICTORY_SKIP_WC_BACK`:
+    // memory asked write-combined is not fetched back from the card).
+    if base.is_null() && !at.is_null() {
+        victory_gpu::title_memory_reserved(at as usize, size, asked);
+    }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -232,6 +241,8 @@ pub extern "system" fn XMemVirtualQuery(
     out: *mut BasicInformation,
 ) -> BOOL {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // (`VICTORY_SOFT_VIEWS`) The host answers of what it has mapped.
+    soft::title_asks(address as usize, 1);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
@@ -398,6 +409,14 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// (`VICTORY_POOL_DISCARD`) A bit per page: written through
+    /// [`Section::window`] and not discarded since (resident in our view).
+    resident: Box<[std::sync::atomic::AtomicU64]>,
+    /// (`VICTORY_POOL_DISCARD`) A bit per page: discarded and not written since.
+    discarded: Box<[std::sync::atomic::AtomicU64]>,
+    /// (`VICTORY_POOL_DISCARD`) A bit per page: lost its last view of its
+    /// own and not written since; only such a page is discarded.
+    queued: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 impl Section {
@@ -445,11 +464,40 @@ impl Section {
             }
             page += run;
         }
+        // Before the caller writes: a page waiting to be discarded is not
+        // any more (`pool_discard`).
+        pool_discard::written(self, index, n);
         Some(base + index * PAGE)
     }
 }
 
 impl Section {
+    /// (`VICTORY_SOFT_VIEWS`) The section's lasting view ([`Section::window`]),
+    /// made if it is not yet, without committing anything; `None` without one.
+    fn lasting(&self) -> Option<usize> {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
+        if !*ON {
+            return None;
+        }
+        let base = *self.window.get_or_init(|| {
+            // SAFETY: the whole of a section we own.
+            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+        });
+        (base != 0).then_some(base)
+    }
+
+    /// (`VICTORY_SOFT_VIEWS`) Whether page `index` is committed (as far as a
+    /// view asked).
+    fn page_committed(&self, index: usize) -> bool {
+        on_wine()
+            || self
+                .committed
+                .get(index / 64)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) >> (index % 64) & 1 != 0)
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
@@ -689,6 +737,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        resident: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        discarded: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        queued: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -1192,6 +1243,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let _timed = soft::Timed::title();
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1255,6 +1307,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    let _timed = soft::Timed::title();
     lift_thread();
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
@@ -1291,6 +1344,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    let _timed = soft::Timed::copies();
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
@@ -1306,8 +1360,16 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let Some(slice) = physical.slice_at(at) else {
             return false;
         };
+        // (`VICTORY_SOFT_VIEWS=copies`) Kept in the books alone.
+        if soft::keep(&mut physical, to + k, &slice) {
+            continue;
+        }
+        let would = (soft::mode() == soft::VERIFY).then(|| slice.clone());
         if !map(&mut physical, to + k, PAGE, slice) {
             return false;
+        }
+        if let Some(slice) = would {
+            soft::would(to + k, &slice);
         }
     }
     true
@@ -1315,9 +1377,12 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    let _timed = soft::Timed::copies();
     let _costed = Costed::begin(None);
     lift_thread();
-    if side_by_side() <= 1 {
+    // (`VICTORY_SOFT_VIEWS=copies`) One page after the other: no system call
+    // is left to share out.
+    if side_by_side() <= 1 || soft::mode() == soft::COPIES {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
@@ -1499,16 +1564,21 @@ struct Op {
     had: bool,
     /// The placeholder is the page's own (or will be, after the unmapping).
     own: bool,
+    /// (`VICTORY_POOL_DISCARD`) What the view taken away showed.
+    old: Option<Slice>,
+    /// (`VICTORY_SOFT_VIEWS`) The view taken away was in the books alone:
+    /// there is nothing to unmap.
+    soft: bool,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op { at, slice, had: false, own: false, old: None, soft: false }
     }
 
     /// The system calls; whether the host did as asked.
     fn run(&self) -> bool {
-        if self.had {
+        if self.had && !self.soft {
             // SAFETY: a view we mapped; it becomes a placeholder again.
             let gone = counted(Call::Unmap, || unsafe {
                 UnmapViewOfFile2(
@@ -1544,7 +1614,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
+                    op.old = Some(slice);
                 }
+                op.soft = soft::take(op.at) == Some(false);
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 (op.had, op.own) = (true, lean());
@@ -1570,6 +1642,12 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     let done = pool::all(ops);
     let mut ok = true;
     for (op, done) in done {
+        if op.had
+            && done
+            && let Some(old) = &op.old
+        {
+            pool_discard::unshown(physical, old);
+        }
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
@@ -1700,7 +1778,7 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own, old: op.old.clone(), soft: op.soft };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
@@ -1862,28 +1940,43 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
+    // (`VICTORY_POOL_DISCARD`) The pages that lost a view, looked at once
+    // the views are as they stay.
+    let mut lost: Vec<Slice> = Vec::new();
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
         shown_mut().forget(at, size, &slice);
+        // (`VICTORY_SOFT_VIEWS`) A view in the books alone: nothing to unmap.
+        let soft = soft::take(at);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        });
+        let gone = if soft == Some(false) {
+            1
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder again.
+            counted(Call::Unmap, || unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            })
+        };
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
+        }
+        // What of the view lay inside the range is gone (the rest is mapped
+        // again below).
+        if gone != 0 && pool_discard::on() {
+            let (lo, hi) = (at.max(base), (at + size).min(end));
+            lost.extend((lo..hi).step_by(PAGE).map(|a| Slice { index: slice.index + (a - at) / PAGE, section: slice.section.clone() }));
         }
         if at < base {
             map(physical, at, base - at, slice.clone());
@@ -1892,6 +1985,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             let index = slice.index + (end - at) / PAGE;
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
+    }
+    for page in &lost {
+        pool_discard::unshown(physical, page);
     }
 }
 
@@ -2013,6 +2109,833 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+/// `VICTORY_SOFT_VIEWS` (default off; from Op-lite's fork, bc264a4):
+/// views of the GPU's page-mapping copies (`map_alias`, `map_aliases`: the
+/// title's `CopyPageMappingsBatchX`) kept in our books alone. The title's GPU
+/// view of its streaming pool is not touched by its CPU, and each such view
+/// cost a `MapViewOfFile3` and later an `UnmapViewOfFile2`, behind the
+/// kernel's address-space lock, and slow when RAM runs short: the frame log's
+/// "remapping" time while driving (126-217 ms a second, peaks of 1.7-1.95 s,
+/// nearly all of it inside those calls).
+///
+/// - `copies` (or `1`; the title's own CPU-view mapping calls are not kept
+///   so): such a view of one page is noted in [`Physical`], [`SHOWN`] and
+///   told to the GPU side as mapped, exactly as [`map`] does, over a
+///   placeholder of its own (cut once, the first time the address is used),
+///   and the host maps nothing; taking it away calls nothing either. Only
+///   pages committed and in a section with a lasting view
+///   ([`Section::lasting`]) are kept so; others are mapped as before
+///   (counted). The GPU side reads such a view from its pages ([`soft::read`]),
+///   guards it in its books, and has it made real (`make_real`) before
+///   anything that does not fault (our writes, the kernel's, the title's
+///   questions to the host about it); anything that faults (the title's CPU,
+///   a direct read of ours) has it made real in its handler, and the access
+///   is made again.
+/// - `verify`: every such view is mapped as before (no change at all) and
+///   recorded as one that would be kept; our reads of it are compared with
+///   what the books would have given (`victory_gpu` `soft_verify`), and our
+///   writes and the kernel's that would have made one real are counted.
+///
+/// Why this cannot deadlock: nothing here waits for a mapping call. `BOOKS`
+/// is held only for its own map's changes, a copy out of the lasting view and
+/// the one `MapViewOfFile3` of a view made real, and nothing that holds it
+/// calls the GPU side or takes another lock; the GPU side asks for the guards'
+/// lock with `try_write` only around `make_real`, so a fault on a thread that
+/// holds it (or [`PHYSICAL`]) never waits. Lock order where both are held:
+/// [`PHYSICAL`], then `BOOKS`; the guards, then `BOOKS`.
+///
+/// Line every 5 s: "soft views (VICTORY_SOFT_VIEWS=...) ...".
+mod soft {
+    use std::collections::{BTreeMap, HashSet};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{LazyLock, RwLock};
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, PAGE_READONLY, PAGE_READWRITE,
+        VirtualFree, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    use super::{PAGE, Physical, Slice};
+
+    pub(super) const OFF: u8 = 0;
+    pub(super) const COPIES: u8 = 1;
+    pub(super) const VERIFY: u8 = 2;
+
+    #[cfg(test)]
+    thread_local! {
+        /// (Tests) The mode on this thread, beside the process's.
+        pub(super) static TEST_MODE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// (Tests) This thread keeps views as `mode` says, the hooks set.
+    #[cfg(test)]
+    pub(super) fn test_mode(mode: u8) {
+        static HOOKS: std::sync::Once = std::sync::Once::new();
+        HOOKS.call_once(|| victory_gpu::use_soft_views(victory_gpu::SoftViews { read, make_real, verify, title: (0, 0) }));
+        TEST_MODE.with(|m| m.set(Some(mode)));
+    }
+
+    /// The title's main image, base and bytes (0, 0 before it is mapped):
+    /// the GPU side counts the faults in it as the title's.
+    fn title_image() -> (usize, usize) {
+        let Some(base) = crate::runtime::main_image() else {
+            return (0, 0);
+        };
+        // SAFETY: the title's image as the loader mapped it, headers first:
+        // the DOS header's pointer to the PE header, whose optional header
+        // has `SizeOfImage` at 0x38 (both formats).
+        unsafe {
+            let pe = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+            if (pe as *const u32).read_unaligned() != 0x4550 {
+                return (base, 0);
+            }
+            (base, ((pe + 0x18 + 0x38) as *const u32).read_unaligned() as usize)
+        }
+    }
+
+    pub(super) fn mode() -> u8 {
+        #[cfg(test)]
+        if let Some(mode) = TEST_MODE.with(std::cell::Cell::get) {
+            return mode;
+        }
+        static MODE: LazyLock<u8> = LazyLock::new(|| {
+            let mode = match std::env::var("VICTORY_SOFT_VIEWS").as_deref().map(str::trim) {
+                Ok("copies" | "1") => COPIES,
+                Ok("verify") => VERIFY,
+                _ => OFF,
+            };
+            if mode != OFF {
+                let title = title_image();
+                victory_gpu::use_soft_views(victory_gpu::SoftViews { read, make_real, verify, title });
+                tracing::info!(
+                    mode = if mode == COPIES { "copies" } else { "verify" },
+                    title = format_args!("{:#x}+{:#x}", title.0, title.1),
+                    "VICTORY_SOFT_VIEWS: views of the GPU's page-mapping copies kept in the books alone until touched (verify: mapped as before, compared)"
+                );
+            }
+            mode
+        });
+        *MODE
+    }
+
+    #[derive(Default)]
+    struct Books {
+        /// Views in the books alone, of one page each: what they show.
+        soft: BTreeMap<usize, Slice>,
+        /// Views that were and were made real (mapped, ours to let go as any).
+        made: HashSet<usize>,
+        /// (verify) Views mapped as before that would be in the books.
+        would: BTreeMap<usize, Slice>,
+    }
+
+    static BOOKS: LazyLock<RwLock<Books>> = LazyLock::new(Default::default);
+
+    fn books() -> std::sync::RwLockReadGuard<'static, Books> {
+        BOOKS.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn books_mut() -> std::sync::RwLockWriteGuard<'static, Books> {
+        BOOKS.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Since the last line (see [`line`]).
+    static N: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+    const KEPT: usize = 0;
+    const GONE_SOFT: usize = 1;
+    const REAL_BY: usize = 2; // ..6: by victory_gpu::SOFT_BY_*
+    const MAPS_SPARED: usize = 6;
+    const UNMAPS_SPARED: usize = 7;
+    const NOT_KEPT: usize = 8;
+    const MAKE_FAILED: usize = 9;
+    const COPY_CALLS: usize = 10;
+    const COPY_NS: usize = 11;
+    const COPY_LONGEST: usize = 12;
+    const TITLE_CALLS: usize = 13;
+    const TITLE_NS: usize = 14;
+    const TITLE_LONGEST: usize = 15;
+    const WOULD: usize = 16;
+    const SPLITS: usize = 17;
+    const GONE_REAL: usize = 18;
+    /// Views in the books now (not since the last line).
+    static NOW: AtomicU64 = AtomicU64::new(0);
+
+    fn count(what: usize, n: u64) {
+        N[what].fetch_add(n, Relaxed);
+    }
+
+    /// `[base, base + PAGE)` to show `slice`, kept in the books alone if it
+    /// can be (`copies`): noted as [`super::map`] notes a view. Whether it was;
+    /// if not, the caller maps it as before.
+    pub(super) fn keep(physical: &mut Physical, base: usize, slice: &Slice) -> bool {
+        if mode() != COPIES {
+            return false;
+        }
+        if slice.section.lasting().is_none() || !slice.section.page_committed(slice.index) {
+            count(NOT_KEPT, 1);
+            return false;
+        }
+        // A placeholder of its own, as a view made real takes it at once.
+        if !(physical.holes.remove(&base) == Some(PAGE) && super::lean()) {
+            super::split(base, PAGE);
+            count(SPLITS, 1);
+        }
+        // Known as such on the GPU side before it hears of the view.
+        victory_gpu::soft_view_noted(base, PAGE);
+        books_mut().soft.insert(base, slice.clone());
+        NOW.fetch_add(1, Relaxed);
+        super::shown_mut().note(base, PAGE, slice);
+        victory_gpu::title_memory_remapped(base, PAGE);
+        victory_gpu::title_memory_view(base, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+        physical.views.insert(base, (PAGE, slice.clone()));
+        count(KEPT, 1);
+        count(MAPS_SPARED, 1);
+        true
+    }
+
+    /// (verify) `[base, base + PAGE)` was mapped as before and would have been kept.
+    pub(super) fn would(base: usize, slice: &Slice) {
+        if mode() != VERIFY || slice.section.lasting().is_none() || !slice.section.page_committed(slice.index) {
+            return;
+        }
+        books_mut().would.insert(base, slice.clone());
+        victory_gpu::soft_view_would(base, PAGE, true);
+        count(WOULD, 1);
+    }
+
+    /// The view at `at` is being taken away: `Some(false)` if it was in the
+    /// books alone (nothing to unmap: its placeholder is its own), `Some(true)`
+    /// if it was and was made real (or, verify, would have been), `None` if it
+    /// is none of ours here.
+    pub(super) fn take(at: usize) -> Option<bool> {
+        if mode() == OFF {
+            return None;
+        }
+        let mut b = books_mut();
+        if b.soft.remove(&at).is_some() {
+            drop(b);
+            NOW.fetch_sub(1, Relaxed);
+            victory_gpu::soft_view_gone(at, PAGE);
+            count(GONE_SOFT, 1);
+            count(UNMAPS_SPARED, 1);
+            return Some(false);
+        }
+        if b.made.remove(&at) {
+            drop(b);
+            victory_gpu::soft_view_gone(at, PAGE);
+            count(GONE_REAL, 1);
+            return Some(true);
+        }
+        if b.would.remove(&at).is_some() {
+            drop(b);
+            victory_gpu::soft_view_would(at, PAGE, false);
+            return Some(true);
+        }
+        None
+    }
+
+    /// `victory_gpu::SoftViews::read`.
+    pub(super) fn read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
+        let b = books();
+        if let Some((&base, slice)) = b.soft.range(..=at).next_back()
+            && at < base + PAGE
+        {
+            let n = (base + PAGE - at).min(len);
+            if let Some(window) = slice.section.lasting() {
+                // SAFETY: committed bytes of the section's lasting view, which the
+                // slice held in the books keeps; `to` has room for `len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping((window + slice.index * PAGE + (at - base)) as *const u8, to, n);
+                }
+                return (true, n);
+            }
+        }
+        let next = b.soft.range(at.saturating_add(1)..).next().map(|(&base, _)| base);
+        (false, next.map_or(len, |next| (next - at).min(len)))
+    }
+
+    /// `victory_gpu::SoftViews::make_real`. Never logs (it may run in the
+    /// fault handler): failures are counted for [`line`].
+    fn make_real(at: usize, len: usize, read_only: &dyn Fn(usize) -> bool, by: u8) -> bool {
+        let end = at.saturating_add(len.max(1));
+        let mut b = books_mut();
+        let hits: Vec<usize> =
+            b.soft.range(..end).rev().take_while(|(base, _)| **base + PAGE > at).map(|(&base, _)| base).collect();
+        let mut any = false;
+        for base in hits {
+            let Some(slice) = b.soft.get(&base).cloned() else { continue };
+            // Mapped read-write and then made read-only where asked: a view
+            // mapped read-only could never be opened again.
+            let read_only = read_only(base / PAGE);
+            let map = || {
+                // SAFETY: the section over the view's own placeholder (made
+                // when it was kept); acts only on a placeholder.
+                unsafe {
+                    MapViewOfFile3(
+                        slice.section.handle,
+                        GetCurrentProcess(),
+                        base as *const c_void,
+                        (slice.index * PAGE) as u64,
+                        PAGE,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                }
+                .Value as usize
+                    == base
+            };
+            // (Not its own placeholder after all: cut out, once more.)
+            // SAFETY: acts only on a placeholder; fails harmlessly on one that
+            // is the page's own already.
+            if !map()
+                && (unsafe { VirtualFree(base as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 || !map())
+            {
+                count(MAKE_FAILED, 1);
+                continue;
+            }
+            if read_only {
+                let mut old = 0;
+                // SAFETY: the view just mapped; only its protection changes.
+                if unsafe { VirtualProtect(base as *const c_void, PAGE, PAGE_READONLY, &mut old) } == 0 {
+                    count(MAKE_FAILED, 1);
+                }
+            }
+            b.soft.remove(&base);
+            b.made.insert(base);
+            NOW.fetch_sub(1, Relaxed);
+            victory_gpu::soft_view_real(base, PAGE);
+            count(REAL_BY + usize::from(by.min(3)), 1);
+            any = true;
+        }
+        any
+    }
+
+    /// `victory_gpu::SoftViews::verify`: each view of `[at, at + len)` that
+    /// would be in the books, its page as mapped against the lasting view's.
+    pub(super) fn verify(at: usize, len: usize) -> (u64, u64) {
+        let end = at.saturating_add(len);
+        let b = books();
+        let (mut same, mut differ) = (0, 0);
+        for (&base, slice) in b.would.range(at.saturating_sub(PAGE - 1)..end) {
+            if base + PAGE <= at {
+                continue;
+            }
+            let Some(window) = slice.section.lasting() else { continue };
+            // SAFETY: a view mapped for real (its unmapping waits for the
+            // books: `take`), and the same page in the section's lasting view.
+            let (here, there) = unsafe {
+                (
+                    std::slice::from_raw_parts(base as *const u8, PAGE),
+                    std::slice::from_raw_parts((window + slice.index * PAGE) as *const u8, PAGE),
+                )
+            };
+            if here == there {
+                same += 1;
+            } else {
+                differ += 1;
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 20 {
+                    let k = here.iter().zip(there).position(|(a, b)| a != b).unwrap_or(0);
+                    tracing::warn!(
+                        view = format_args!("{base:#x}"),
+                        section = format_args!("{:#x}", slice.section.handle as usize),
+                        page = slice.index,
+                        first_byte = k,
+                        "soft views (VICTORY_SOFT_VIEWS=verify): a view's bytes differ from what the books read (or changed between the two reads)"
+                    );
+                }
+            }
+        }
+        (same, differ)
+    }
+
+    /// The title asks the host about `[at, at + len)` (a question, an
+    /// allocation at an address): views in the books there are made real first.
+    pub(super) fn title_asks(at: usize, len: usize) {
+        if mode() == COPIES {
+            victory_gpu::soft_make_real(at, len, victory_gpu::SOFT_BY_TITLE_CALL);
+        }
+    }
+
+    thread_local! {
+        static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Times a mapping call, the outermost on its thread, while it lives
+    /// (counted with the switch set, `verify` too: the two runs compare).
+    pub(super) struct Timed(Option<(std::time::Instant, usize)>);
+
+    impl Timed {
+        pub(super) fn copies() -> Timed {
+            Timed::begin(COPY_CALLS)
+        }
+
+        pub(super) fn title() -> Timed {
+            Timed::begin(TITLE_CALLS)
+        }
+
+        fn begin(kind: usize) -> Timed {
+            if mode() == OFF {
+                return Timed(None);
+            }
+            let outer = DEPTH.with(|d| {
+                d.set(d.get() + 1);
+                d.get() == 1
+            });
+            Timed(outer.then(|| (std::time::Instant::now(), kind)))
+        }
+    }
+
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            if mode() == OFF {
+                return;
+            }
+            DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            let Some((began, kind)) = self.0 else { return };
+            let ns = began.elapsed().as_nanos() as u64;
+            count(kind, 1);
+            count(kind + 1, ns);
+            N[kind + 2].fetch_max(ns, Relaxed);
+            line();
+        }
+    }
+
+    /// The line, every five seconds.
+    fn line() {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+        let now = START.elapsed().as_millis() as u64;
+        let last = LAST.load(Relaxed);
+        if now < last + 5000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let n: Vec<u64> = N.iter().map(|n| n.swap(0, Relaxed)).collect();
+        let g = victory_gpu::soft_view_counts();
+        let ms = |ns: u64| ns as f64 / 1e6;
+        tracing::info!(
+            "soft views (VICTORY_SOFT_VIEWS={}), last {:.1} s: kept soft {} (in the books now {}), let go untouched {}, let go after made real {}; \
+             made real by a title fault {}, by a fault of other code {}, by our writes {}, by title calls {}; \
+             map calls spared {}, unmap calls spared {}, placeholders cut {}, not kept (uncommitted or no lasting view) {}, made real FAILED {}; \
+             time in the mapping calls: copies {} calls {:.1} ms (longest {:.1} ms), title's own {} calls {:.1} ms (longest {:.1} ms); \
+             reads from the books {} ({} KiB); guarded in the books {} here, {} as another view; made real read-only for want of the guards' lock {}, \
+             writes let through to such {}; verify: views that would be kept {}, our reads of them {} ({} KiB), pages compared the same {}, DIFFERING {}, \
+             our writes and the kernel's that would make one real {}",
+            match mode() {
+                COPIES => "copies",
+                _ => "verify",
+            },
+            (now - last) as f64 / 1e3,
+            n[KEPT],
+            NOW.load(Relaxed),
+            n[GONE_SOFT],
+            n[GONE_REAL],
+            n[REAL_BY],
+            n[REAL_BY + 1],
+            n[REAL_BY + 2],
+            n[REAL_BY + 3],
+            n[MAPS_SPARED],
+            n[UNMAPS_SPARED],
+            n[SPLITS],
+            n[NOT_KEPT],
+            n[MAKE_FAILED],
+            n[COPY_CALLS],
+            ms(n[COPY_NS]),
+            ms(n[COPY_LONGEST]),
+            n[TITLE_CALLS],
+            ms(n[TITLE_NS]),
+            ms(n[TITLE_LONGEST]),
+            g[0],
+            g[1] >> 10,
+            g[2],
+            g[3],
+            g[4],
+            g[5],
+            n[WOULD],
+            g[6],
+            g[7] >> 10,
+            g[8],
+            g[9],
+            g[10]
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn soft_now(at: usize) -> bool {
+        books().soft.contains_key(&at)
+    }
+
+    #[cfg(test)]
+    pub(super) fn made_now(at: usize) -> bool {
+        books().made.contains(&at)
+    }
+}
+
+
+/// `VICTORY_POOL_DISCARD=1` (off by default; from Op-lite's fork by way of
+/// LibsMQG/hle-d3d12-7900xtx; needs the section's lasting view,
+/// `VICTORY_SECTION_WINDOW`).
+///
+/// The lasting view ([`Section::window`]) keeps every page DirectStorage
+/// ever wrote through it in this process's working set, also after the
+/// title has given the page back (24.7 GB working set against 19.1 where it
+/// was measured; 16 to 24 GB here, with 1 to 2 GB of RAM left free and the
+/// rest paged). The title's streaming pool is one allocation it shows whole
+/// at one address for good (its pool view) and maps page by page into its
+/// CPU and GPU streaming views from a free list: a page shown by no view but
+/// a whole-section one is on that free list and its bytes are dead.
+///
+/// Such a page, still so [`pool_discard::delay`] after it lost its last view
+/// of its own and not written since, while free RAM is under
+/// `VICTORY_POOL_DISCARD_BELOW_MB` (4096; 0: always), is reset in the
+/// lasting view (`MEM_RESET`: Windows drops it rather than writing it to the
+/// page file) and taken out of the working set there and in the whole views
+/// that still show it (a page stays in memory while any view of it is in the
+/// working set).
+///
+/// Here, over the fork it comes from: a page DirectStorage writes again
+/// after it lost its view (a free page filled before it is mapped) is not
+/// discarded ([`Section::queued`], and [`GATE`] between the look and the
+/// reset); pages waiting while RAM is plentiful are let go of after the
+/// delay, so that a section the title frees is not held; the whole views
+/// are trimmed too. `VICTORY_POOL_DISCARD_DELAY_S`: 0 (default) adaptive
+/// 2-10 s, N fixed. A line every 30 s: "pool discard: ...".
+mod pool_discard {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
+    use std::time::{Duration, Instant};
+
+    use super::{PAGE, Physical, Section, Slice};
+
+    /// Tests turn it on without the switch.
+    #[cfg(test)]
+    pub(super) static FORCE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn on() -> bool {
+        #[cfg(test)]
+        if FORCE.load(Relaxed) {
+            return true;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let window = std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0");
+            let on = window && std::env::var_os("VICTORY_POOL_DISCARD").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!(
+                    "VICTORY_POOL_DISCARD: pool pages the title has given back (shown by no view but its whole pool view) are reset and taken out of the working set while free RAM is short"
+                );
+            }
+            on
+        })
+    }
+
+    /// Writers through the lasting views ([`written`], shared) against the
+    /// discard's look and reset (alone): a page is either written after its
+    /// reset (which keeps the new bytes) or not reset at all.
+    static GATE: RwLock<()> = RwLock::new(());
+
+    /// Pages resident through the lasting views, discarded since the
+    /// start, resets refused, rewritten within 5 s of their discard.
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    const RESIDENT: usize = 0;
+    const DISCARDED: usize = 1;
+    const FAILED: usize = 2;
+    const REWRITTEN: usize = 3;
+
+    /// Pages that lost a view, to look at again later: when, and the page.
+    static UNSHOWN: Mutex<VecDeque<(Instant, Slice)>> = Mutex::new(VecDeque::new());
+    /// The most pages kept noted.
+    const UNSHOWN_MOST: usize = 1 << 18;
+    /// When each page was discarded, until written again (or 5 s on).
+    static DISCARDED_AT: LazyLock<Mutex<HashMap<(usize, usize), Instant>>> = LazyLock::new(Default::default);
+    /// Discards in the adaptive window, and of them rewritten within 5 s.
+    static WINDOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static HELD_BY_RAM: AtomicBool = AtomicBool::new(false);
+    static DELAY_MS: AtomicU64 = AtomicU64::new(2000);
+
+    fn key(section: &Section, index: usize) -> (usize, usize) {
+        (std::ptr::from_ref(section) as usize, index)
+    }
+
+    /// Pages `[index, index + n)` of `section` are about to be written
+    /// through its lasting view: resident there from now on, and no longer
+    /// waiting to be discarded.
+    pub(super) fn written(section: &Section, index: usize, n: usize) {
+        if !on() {
+            return;
+        }
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+        for k in index..(index + n).min(section.pages) {
+            let bit = 1u64 << (k % 64);
+            section.queued[k / 64].fetch_and(!bit, Relaxed);
+            if section.resident[k / 64].fetch_or(bit, Relaxed) & bit == 0 {
+                COUNTS[RESIDENT].fetch_add(1, Relaxed);
+            }
+            if section.discarded[k / 64].fetch_and(!bit, Relaxed) & bit != 0 {
+                let at = DISCARDED_AT.lock().unwrap_or_else(|e| e.into_inner()).remove(&key(section, k));
+                if at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+                    COUNTS[REWRITTEN].fetch_add(1, Relaxed);
+                    WINDOW[1].fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The addresses of whole-section views that show `page`, if only such
+    /// views show it now, and at least one; else `None`.
+    fn only_whole_views(physical: &Physical, page: &Slice) -> Option<Vec<usize>> {
+        let addresses = super::SHOWN.read().unwrap_or_else(|e| e.into_inner()).at(page);
+        let size = page.section.pages * PAGE;
+        let whole = !addresses.is_empty()
+            && addresses.iter().all(|&(a, _)| {
+                physical
+                    .views
+                    .range(..=a)
+                    .next_back()
+                    .is_some_and(|(&at, (len, slice))| at + len > a && *len == size && slice.index == 0)
+            });
+        whole.then(|| addresses.into_iter().map(|(a, _)| a).collect())
+    }
+
+    /// A page lost a view (with the views' lock held): noted if it is
+    /// resident in our lasting view and only the pool view shows it now.
+    pub(super) fn unshown(physical: &Physical, page: &Slice) {
+        if !on() {
+            return;
+        }
+        let bit = 1u64 << (page.index % 64);
+        if page.index >= page.section.pages
+            || page.section.resident[page.index / 64].load(Relaxed) & bit == 0
+            || only_whole_views(physical, page).is_none()
+        {
+            return;
+        }
+        page.section.queued[page.index / 64].fetch_or(bit, Relaxed);
+        UNSHOWN.lock().unwrap_or_else(|e| e.into_inner()).push_back((Instant::now(), page.clone()));
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("victory-pool-discard".into()).spawn(discard_loop);
+        });
+    }
+
+    fn below() -> u64 {
+        static MB: OnceLock<u64> = OnceLock::new();
+        let mb = *MB.get_or_init(|| {
+            let mb = std::env::var("VICTORY_POOL_DISCARD_BELOW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096);
+            tracing::info!(mb, "VICTORY_POOL_DISCARD_BELOW_MB: pool pages are discarded only while free RAM is under this (0: always)");
+            mb
+        });
+        if mb == 0 { u64::MAX } else { mb << 20 }
+    }
+
+    fn free_ram() -> Option<u64> {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+        let mut info = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+        (unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0).then(|| info.PhysicalAvailable as u64 * info.PageSize as u64)
+    }
+
+    fn delay_setting() -> u64 {
+        static S: OnceLock<u64> = OnceLock::new();
+        *S.get_or_init(|| {
+            let s = std::env::var("VICTORY_POOL_DISCARD_DELAY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+            tracing::info!(s, "VICTORY_POOL_DISCARD_DELAY_S: wait after a pool page's last unmapping before it is discarded (0: adaptive 2-10 s by pages rewritten within 5 s)");
+            s
+        })
+    }
+
+    /// The next adaptive delay from the last window's discards `d` and of
+    /// them rewritten within 5 s `r`, and free RAM: more than a quarter
+    /// rewritten doubles it (up to 10 s), under 5 % halves it (down to 2 s);
+    /// under 1 GiB free RAM it is 2 s.
+    pub(super) fn next_delay(ms: u64, d: u64, r: u64, free: Option<u64>) -> u64 {
+        if free.is_some_and(|f| f < 1 << 30) {
+            return 2000;
+        }
+        if d >= 64 && r * 4 > d {
+            (ms * 2).min(10_000)
+        } else if d >= 64 && r * 20 < d {
+            (ms / 2).max(2000)
+        } else {
+            ms
+        }
+    }
+
+    fn delay() -> Duration {
+        match delay_setting() {
+            0 => Duration::from_millis(DELAY_MS.load(Relaxed)),
+            s => Duration::from_secs(s),
+        }
+    }
+
+    /// The pages noted at least `quiet` ago, taken off the queue (and those
+    /// over [`UNSHOWN_MOST`]).
+    fn due(quiet: Duration) -> Vec<Slice> {
+        let mut queue = UNSHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let over = queue.len().saturating_sub(UNSHOWN_MOST);
+        let n = queue.iter().skip(over).take_while(|(at, _)| at.elapsed() >= quiet).count();
+        queue.drain(..over + n).skip(over).map(|(_, s)| s).collect()
+    }
+
+    fn discard_loop() {
+        let mut window = Instant::now();
+        let mut said = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if window.elapsed() >= Duration::from_secs(5) {
+                window = Instant::now();
+                let (d, r) = (WINDOW[0].swap(0, Relaxed), WINDOW[1].swap(0, Relaxed));
+                DELAY_MS.store(next_delay(DELAY_MS.load(Relaxed), d, r, free_ram()), Relaxed);
+                DISCARDED_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, at| at.elapsed() < Duration::from_secs(5));
+            }
+            if said.elapsed() >= Duration::from_secs(30) {
+                said = Instant::now();
+                tracing::info!("{}", line());
+            }
+            let due = due(delay());
+            if free_ram().is_some_and(|free| free >= below()) {
+                // Plenty of RAM: let go of them (and of the sections they hold).
+                HELD_BY_RAM.store(true, Relaxed);
+                continue;
+            }
+            HELD_BY_RAM.store(false, Relaxed);
+            // Pieces of 1,024 pages, the locks let go between them.
+            for piece in due.chunks(1024) {
+                discard(piece);
+            }
+        }
+    }
+
+    /// Discards those of `pages` that are still waiting for it: resident in
+    /// a lasting view, written by nobody since they lost their last view of
+    /// their own, and shown by whole views alone. How many it discarded.
+    pub(super) fn discard(pages: &[Slice]) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_RESET, PAGE_READWRITE, VirtualAlloc, VirtualUnlock};
+        let physical = super::physical();
+        let gate = GATE.write().unwrap_or_else(|e| e.into_inner());
+        // (lasting view base, first index, pages)
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut views: Vec<usize> = Vec::new();
+        let mut done = 0;
+        for page in pages {
+            let section = &*page.section;
+            let Some(&base) = section.window.get() else { continue };
+            let (word, bit) = (page.index / 64, 1u64 << (page.index % 64));
+            if base == 0
+                || page.index >= section.pages
+                || section.resident[word].load(Relaxed) & bit == 0
+                || section.queued[word].load(Relaxed) & bit == 0
+            {
+                continue;
+            }
+            let Some(shown) = only_whole_views(&physical, page) else { continue };
+            section.queued[word].fetch_and(!bit, Relaxed);
+            section.resident[word].fetch_and(!bit, Relaxed);
+            section.discarded[word].fetch_or(bit, Relaxed);
+            DISCARDED_AT.lock().unwrap_or_else(|e| e.into_inner()).insert(key(section, page.index), Instant::now());
+            WINDOW[0].fetch_add(1, Relaxed);
+            views.extend(shown);
+            done += 1;
+            match runs.last_mut() {
+                Some((b, first, n)) if *b == base && *first + *n == page.index => *n += 1,
+                _ => runs.push((base, page.index, 1)),
+            }
+        }
+        for (base, first, n) in runs {
+            let (at, len) = ((base + first * PAGE) as *mut core::ffi::c_void, n * PAGE);
+            // SAFETY: committed pages of a lasting view whose bytes are dead
+            // (above); the views' lock keeps maps of them out, the gate
+            // writes, and `pages` holds the sections.
+            let reset = unsafe { VirtualAlloc(at, len, MEM_RESET, PAGE_READWRITE) };
+            if reset.is_null() && COUNTS[FAILED].fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "VICTORY_POOL_DISCARD: MEM_RESET refused (taken out of the working set only)");
+            }
+            // SAFETY: as above; on pages not locked this only takes them out
+            // of the working set.
+            unsafe { VirtualUnlock(at, len) };
+            COUNTS[RESIDENT].fetch_sub(n as u64, Relaxed);
+            COUNTS[DISCARDED].fetch_add(n as u64, Relaxed);
+        }
+        // The whole views that show them: a page stays in memory while any
+        // view of it is in the working set. In runs of neighbouring pages,
+        // one call each (the views' lock, which the title's mapping calls
+        // wait for, is held).
+        views.sort_unstable();
+        views.dedup();
+        for (at, n) in page_runs(&views) {
+            // SAFETY: pages of views of ours, mapped (the views' lock is
+            // held); this only takes them out of the working set.
+            unsafe { VirtualUnlock(at as *mut core::ffi::c_void, n * PAGE) };
+        }
+        drop(gate);
+        drop(physical);
+        done
+    }
+
+    /// Sorted page addresses as runs of neighbours: (first, pages).
+    pub(super) fn page_runs(at: &[usize]) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &a in at {
+            match runs.last_mut() {
+                Some((first, n)) if *first + *n * PAGE == a => *n += 1,
+                _ => runs.push((a, 1)),
+            }
+        }
+        runs
+    }
+
+    /// "pool discard: ..." with the process's working set.
+    fn line() -> String {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        let mb = |pages: u64| (pages * PAGE as u64) >> 20;
+        let failed = COUNTS[FAILED].load(Relaxed);
+        format!(
+            "pool discard: pool pages resident {} MB, discarded this run {} MB, rewritten within 5 s of a discard {} MB (delay {} ms), working set {} MB (peak {} MB), free RAM {} MB (VICTORY_POOL_DISCARD=1{}; only under {} MB free RAM, VICTORY_POOL_DISCARD_BELOW_MB{})",
+            mb(COUNTS[RESIDENT].load(Relaxed)),
+            mb(COUNTS[DISCARDED].load(Relaxed)),
+            mb(COUNTS[REWRITTEN].load(Relaxed)),
+            delay().as_millis(),
+            c.WorkingSetSize >> 20,
+            c.PeakWorkingSetSize >> 20,
+            free_ram().unwrap_or(0) >> 20,
+            if failed == 0 { String::new() } else { format!(", resets refused {failed}") },
+            if below() == u64::MAX { "any".to_owned() } else { (below() >> 20).to_string() },
+            if HELD_BY_RAM.load(Relaxed) { "; held now: RAM plentiful" } else { "" },
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{PAGE, next_delay, page_runs};
+
+        #[test]
+        fn neighbouring_pages_make_one_run() {
+            let p = |n: usize| 0x10_0000 + n * PAGE;
+            assert_eq!(page_runs(&[p(0), p(1), p(2), p(5), p(6), p(9)]), vec![(p(0), 3), (p(5), 2), (p(9), 1)]);
+            assert_eq!(page_runs(&[]), vec![]);
+        }
+
+        #[test]
+        fn the_discard_delay_adapts_to_pages_rewritten_soon() {
+            let plenty = Some(8u64 << 30);
+            assert_eq!(next_delay(2000, 100, 30, plenty), 4000);
+            assert_eq!(next_delay(8000, 100, 30, plenty), 10_000);
+            assert_eq!(next_delay(4000, 100, 2, plenty), 2000);
+            assert_eq!(next_delay(4000, 100, 10, plenty), 4000);
+            assert_eq!(next_delay(4000, 10, 10, plenty), 4000, "too few discards to judge");
+            assert_eq!(next_delay(8000, 100, 30, Some(512 << 20)), 2000, "RAM short");
+        }
     }
 }
 
@@ -2237,6 +3160,120 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    /// The host's state of the page at `address`.
+    fn host_state(address: *const c_void) -> u32 {
+        // SAFETY: plain data; zero is a valid value.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { windows_sys::Win32::System::Memory::VirtualQuery(address, &mut info, size_of_val(&info)) }, 0);
+        info.State
+    }
+
+    /// (`VICTORY_SOFT_VIEWS=copies`) A page-mapping copy's view kept in the
+    /// books alone: the host has a placeholder there and maps nothing; the
+    /// books read its page's bytes; a touch makes it real (the access made
+    /// again), and so does a question of the title's; let go untouched it
+    /// leaves a placeholder of its own that a view of the title's takes.
+    #[test]
+    fn views_of_the_copies_are_kept_in_the_books_alone() {
+        soft::test_mode(soft::COPIES);
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = |pages: usize| XMemVirtualAlloc(std::ptr::null_mut(), pages * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (pool, gpu) = (reserve(2), reserve(3));
+        assert!(!pool.is_null() && !gpu.is_null());
+        let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
+        assert_eq!(XMemMapPhysicalPages(pool, 2, pages.as_ptr()), pool);
+        // SAFETY: mapped read-write.
+        unsafe {
+            pool.cast::<u8>().add(5).write(0x55);
+            at(pool, 1).cast::<u8>().add(7).write(0x77);
+        }
+        // Two pages at the GPU view, the middle one of three.
+        assert!(map_aliases(&[(at(gpu, 1) as u64, pool as u64, PAGE as u64), (at(gpu, 2) as u64, at(pool, 1) as u64, PAGE as u64)]));
+        for k in [1, 2] {
+            assert!(soft::soft_now(at(gpu, k) as usize), "page {k} in the books");
+            assert_eq!(host_state(at(gpu, k)), MEM_RESERVE, "page {k}: nothing mapped");
+        }
+        // The books read what the pages hold, from inside one view to the next.
+        let mut out = vec![0u8; PAGE];
+        let from = at(gpu, 1) as usize + PAGE / 2;
+        assert_eq!(soft::read(from, out.as_mut_ptr(), PAGE), (true, PAGE / 2));
+        assert_eq!(soft::read(from + PAGE / 2, out[PAGE / 2..].as_mut_ptr(), PAGE / 2), (true, PAGE / 2));
+        assert_eq!(out[PAGE / 2 + 7], 0x77);
+        // Before the views: no view there, up to the first.
+        assert_eq!(soft::read(gpu as usize, out.as_mut_ptr(), 2 * PAGE), (false, PAGE));
+        // The page shown as the title would see it, in our records.
+        assert!(pages_shown(&pages[..1], 0, PAGE).contains(&(at(gpu, 1) as usize, PAGE)));
+        // A touch: made real (the GPU side's handler) and read again.
+        // SAFETY: the view in the books is made real by the read's fault.
+        assert_eq!(unsafe { at(gpu, 1).cast::<u8>().add(5).read_volatile() }, 0x55);
+        assert!(soft::made_now(at(gpu, 1) as usize) && !soft::soft_now(at(gpu, 1) as usize));
+        assert_eq!(host_state(at(gpu, 1)), MEM_COMMIT);
+        // Read-write: nothing guards it.
+        // SAFETY: mapped read-write now.
+        unsafe { at(gpu, 1).cast::<u8>().add(6).write_volatile(0x66) };
+        // SAFETY: the same page in the pool view.
+        assert_eq!(unsafe { pool.cast::<u8>().add(6).read() }, 0x66);
+        // A question of the title's makes the other real first.
+        let mut info = query(gpu);
+        // SAFETY: a pseudo handle of our own process.
+        assert_ne!(XMemVirtualQuery(unsafe { GetCurrentProcess() }, at(gpu, 2), &mut info), 0);
+        assert!(soft::made_now(at(gpu, 2) as usize));
+        assert_eq!(host_state(at(gpu, 2)), MEM_COMMIT);
+        // Let go (made real: unmapped as any view).
+        assert!(map_aliases(&[(at(gpu, 1) as u64, 0, 2 * PAGE as u64)]));
+        for k in [1, 2] {
+            assert!(!soft::made_now(at(gpu, k) as usize) && !soft::soft_now(at(gpu, k) as usize));
+            assert_eq!(host_state(at(gpu, k)), MEM_RESERVE);
+        }
+        // Kept again, and let go untouched: no call, and the placeholder
+        // left is the page's own, which a view of the title's takes.
+        assert!(map_alias(gpu as u64, at(pool, 1) as u64, PAGE as u64));
+        assert!(soft::soft_now(gpu as usize));
+        assert!(map_alias(gpu as u64, 0, PAGE as u64));
+        assert!(!soft::soft_now(gpu as usize));
+        assert_eq!(XMemMapPhysicalPages(gpu, 1, pages[1..].as_ptr()), gpu);
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { gpu.cast::<u8>().add(7).read() }, 0x77);
+        // A view of the title's over one in the books takes its place.
+        assert!(map_alias(at(gpu, 1) as u64, pool as u64, PAGE as u64));
+        assert!(soft::soft_now(at(gpu, 1) as usize));
+        assert_eq!(XMemMapPhysicalPages(at(gpu, 1), 1, pages[..1].as_ptr()), at(gpu, 1));
+        assert!(!soft::soft_now(at(gpu, 1) as usize));
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { at(gpu, 1).cast::<u8>().add(5).read() }, 0x55);
+        assert_eq!(XMemMapPhysicalPages(gpu, 2, std::ptr::null()), gpu);
+        assert_eq!(XMemMapPhysicalPages(pool, 2, std::ptr::null()), pool);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        soft::test_mode(soft::OFF);
+    }
+
+    /// (`VICTORY_SOFT_VIEWS=verify`) The copies' views mapped as before,
+    /// recorded as views that would be kept: the books read the same bytes.
+    #[test]
+    fn verify_maps_as_before_and_the_books_read_the_same() {
+        soft::test_mode(soft::VERIFY);
+        let mut pages = [0usize; 1];
+        let mut n = 1;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (pool, gpu) = (reserve(), reserve());
+        assert_eq!(XMemMapPhysicalPages(pool, 1, pages.as_ptr()), pool);
+        // SAFETY: mapped read-write.
+        unsafe { pool.cast::<u8>().add(9).write(0x99) };
+        assert!(map_alias(gpu as u64, pool as u64, PAGE as u64));
+        assert_eq!(query(gpu).host.State, MEM_COMMIT, "mapped as before");
+        assert!(!soft::soft_now(gpu as usize));
+        assert_eq!(soft::verify(gpu as usize, PAGE), (1, 0), "the view and the books read the same page");
+        assert!(map_alias(gpu as u64, 0, PAGE as u64));
+        assert_eq!(soft::verify(gpu as usize, PAGE), (0, 0), "forgotten with the view");
+        assert_eq!(XMemMapPhysicalPages(pool, 1, std::ptr::null()), pool);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        soft::test_mode(soft::OFF);
     }
 
     /// A thread that reads a mapped page in place, as the GPU side reads a
@@ -2664,6 +3701,68 @@ mod tests {
         assert!(busy_after(true, ms(15), ms(250)) && !busy_after(true, ms(12), ms(250)));
         // A window without a call, then one short one.
         assert!(!busy_after(true, ms(5), ms(4000)));
+    }
+
+    /// `VICTORY_POOL_DISCARD`: a pool page DirectStorage filled and the title
+    /// gave back (shown by the whole pool view alone) is discarded; one
+    /// filled again before it is mapped, one never filled, and one still
+    /// mapped are not; a discarded page written again shows the new bytes.
+    #[test]
+    fn pool_pages_given_back_are_discarded_and_none_written_since() {
+        pool_discard::FORCE.store(true, Ordering::Relaxed);
+        let pages = allocate(4);
+        let reserve = |n: usize| {
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!at.is_null());
+            at
+        };
+        let (whole, own, kept) = (reserve(4), reserve(2), reserve(1));
+        // The pool view: the whole allocation at one address, for good.
+        assert_eq!(XMemMapPhysicalPages(whole, 4, pages.as_ptr()), whole);
+        // Pages 1 and 2 in views of their own, page 3 in another, all filled
+        // by DirectStorage.
+        assert_eq!(XMemMapPhysicalPages(own, 2, pages[1..].as_ptr()), own);
+        assert_eq!(XMemMapPhysicalPages(kept, 1, pages[3..].as_ptr()), kept);
+        assert!(write_physical(&pages[1..4], 0, &vec![0xab; 3 * PAGE]));
+        // Pages 1 and 2 are given back; page 2 is filled again before it is
+        // mapped anew.
+        assert_eq!(XMemMapPhysicalPages(own, 2, std::ptr::null()), own);
+        assert!(write_physical(&pages[2..3], 0, &vec![0xcd; PAGE]));
+        let slice = |n: usize| page_table().pages.get(&pages[n]).cloned().expect("known page");
+        let all: Vec<Slice> = (0..4).map(slice).collect();
+        // In the working set before (written through the lasting view, read
+        // through the pool view), out of it after, in both.
+        // SAFETY: the pool view is mapped.
+        let _ = unsafe { whole.wrapping_byte_add(PAGE).cast::<u8>().read_volatile() };
+        let lasting = page_table().pages.get(&pages[1]).and_then(|s| s.section.window.get().copied()).expect("a lasting view") + PAGE;
+        let resident = |at: usize| {
+            use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+            // SAFETY: plain data; zero is a valid value.
+            let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+            info.VirtualAddress = at as *mut c_void;
+            // SAFETY: one entry, of its size, for our own process.
+            let asked = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut info).cast(), size_of_val(&info) as u32) };
+            assert_ne!(asked, 0);
+            // SAFETY: the union's flags, as filled in.
+            let flags = unsafe { info.VirtualAttributes.Flags };
+            flags & 1 != 0
+        };
+        assert!(resident(whole as usize + PAGE) && resident(lasting), "resident before");
+        assert_eq!(pool_discard::discard(&all), 1, "page 1 alone");
+        assert!(!resident(whole as usize + PAGE), "out of the pool view's working set");
+        assert!(!resident(lasting), "out of the lasting view's working set");
+        assert_eq!(pool_discard::discard(&all), 0, "once");
+        // Page 2 kept the bytes it was filled with again, page 3 its own.
+        assert!(page_bytes(pages[2]).iter().all(|&b| b == 0xcd));
+        assert!(page_bytes(pages[3]).iter().all(|&b| b == 0xab));
+        // Page 1 filled again: its new bytes show through the pool view.
+        assert!(write_physical(&pages[1..2], 0, &[0x11; 64]));
+        // SAFETY: the pool view is mapped read-write.
+        assert_eq!(unsafe { whole.wrapping_byte_add(PAGE + 63).cast::<u8>().read() }, 0x11);
+        for (at, n) in [(whole, 4), (kept, 1)] {
+            assert_eq!(XMemMapPhysicalPages(at, n, std::ptr::null()), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
     #[test]

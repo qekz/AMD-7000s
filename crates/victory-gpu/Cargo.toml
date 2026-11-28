@@ -31,6 +31,9 @@ diagnostics = []
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# mimalloc (MIT) as the global allocator of release builds (diagnostics builds count allocations
+# through their own; Op-lite e5e7120: with fat LTO about -5 ms a frame in busy scenes).
+mimalloc = { version = "0.1.52", default-features = false }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

@@ -110,6 +110,17 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     }
 }
 
+/// `VICTORY_PROFILE_ONLY=<prefix>`: only threads whose name begins with it are
+/// sampled (`victory-` for ours alone). Walking the title's stacks can fault
+/// inside the system's unwinder (an access violation in `ntdll` under
+/// `unwind_into`, run diag-profile of 2026-11-26, a minute and a half into the
+/// world); our own threads' code has unwind data throughout. Unset: all, as
+/// before.
+fn only() -> Option<&'static str> {
+    static ONLY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| std::env::var("VICTORY_PROFILE_ONLY").ok().filter(|v| !v.is_empty())).as_deref()
+}
+
 /// Opens the threads that are new, and chooses the ones to sample.
 fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     for id in other_threads() {
@@ -131,7 +142,8 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
         });
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
-    for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
+    let only = only();
+    for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null() && only.is_none_or(|p| t.name.starts_with(p))) {
         t.now = cpu(t.handle);
         ran.push((t.now - t.last, id));
         t.last = t.now;

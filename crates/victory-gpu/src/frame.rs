@@ -183,21 +183,31 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
+    // The tick is this waiter's only when it advanced `last`: two waits that
+    // wake together otherwise both end on it, and the title sees two events
+    // in one tick. A loser waits again on the next tick, until its deadline
+    // (measured from the call, so a sleep that woke late does not stretch
+    // it). From LibsMQG/hle-d3d12-amd 94f6766 and c85d6f1 (JordanFableFur).
+    let mut slept = Duration::ZERO;
+    let hr = loop {
+        if wait > limit.saturating_sub(slept) {
+            std::thread::sleep(limit.saturating_sub(slept));
+            break TIMEOUT;
+        }
         if !wait.is_zero() {
             std::thread::sleep(wait);
         }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
+        slept += wait;
+        if last(kind).fetch_max(tick, Ordering::Relaxed) < tick {
+            break S_OK;
+        }
+        (tick, wait) = next_tick(kind);
     };
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, slept.min(limit).as_micros() as u64);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {

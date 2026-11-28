@@ -71,9 +71,15 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Fat LTO across all crates (Op-lite e5e7120: with mimalloc about -5 ms a frame in busy scenes,
+# against a build without LTO; here against thin LTO, so less). Builds take longer.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+lto = false
+codegen-units = 16
