@@ -21,7 +21,7 @@ frame line; hitches: every presented frame).
 - Result (16 minutes, no crash): frames over 250 ms from about 1 a minute to
   about 0.4, the 0.1 % low from 190 to 147 ms.
 - Launcher fits itself to the PC (VRAM, RAM), English messages outside German
-  Windows, English option names; `scripts\prepare.ps1`, `Play-qekz.cmd`.
+  Windows, English option names; `scripts\prepare.ps1`, `Play-AMD-7000s.cmd`.
 
 ## 2026-11-27, evening
 

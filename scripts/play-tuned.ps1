@@ -1,4 +1,4 @@
-# qekz-AMD's launcher (English summary; the notes below are in German, messages follow the
+# AMD-7000s's launcher (English summary; the notes below are in German, messages follow the
 # system language):
 #   scripts\play-tuned.ps1                       play (release build), drawn at 1080p, 1440p output
 #   scripts\play-tuned.ps1 -Resolution 1440      drawn and output at 2560x1440 (also: 4k)

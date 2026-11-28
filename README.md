@@ -1,4 +1,4 @@
-# qekz-AMD
+# AMD-7000s
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies,
@@ -124,8 +124,8 @@ You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader model
 your own dump of the title.
 
 ```powershell
-git clone https://github.com/qekz/qekz-AMD
-cd qekz-AMD
+git clone https://github.com/qekz/AMD-7000s
+cd AMD-7000s
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --release -p victory
 ```
@@ -144,7 +144,7 @@ It translates with the same switches the launcher plays with (renderer patch 5
 changes the translation), so run it rather than `victory shaders` alone. It can
 be stopped and goes on where it was.
 
-Then play: double-click `Play-qekz.cmd`, or
+Then play: double-click `Play-AMD-7000s.cmd`, or
 
 ```powershell
 scripts\play-tuned.ps1
