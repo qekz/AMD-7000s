@@ -1,3 +1,13 @@
+# qekz-AMD's launcher (English summary; the notes below are in German, messages follow the
+# system language):
+#   scripts\play-tuned.ps1                       play (release build), drawn at 1080p, 1440p output
+#   scripts\play-tuned.ps1 -Resolution 1440      drawn and output at 2560x1440 (also: 4k)
+#   scripts\play-tuned.ps1 -RayTracing           the title's ray-traced light (much slower)
+#   scripts\play-tuned.ps1 -Safe / -NoPatches    leave out the newest ways / the renderer patches
+#   scripts\play-tuned.ps1 -More @{VICTORY_X='y'}   any other switch
+# Settings follow the PC: full textures from 20 GB of VRAM, in-place memory by the RAM size,
+# one list translator per logical processor. Before the first start: scripts\prepare.ps1.
+#
 # Startet das Spiel mit den Einstellungen von scripts\play.ps1 (VIctory-7900XTX) und den
 # Renderer-Patches 1, 2, 5, 6 und 7 (README "Renderer patches"), im Series-X-Profil (volle
 # Aufloesung), abgestimmt auf diesen PC (Ryzen 7 9800X3D, Radeon RX 7900 XTX, 32 GB RAM).
@@ -57,18 +67,21 @@ param(
     [switch]$NoBigHeap,     # die kleinere Deskriptor-Tabelle wie bisher (VICTORY_BIG_HEAP aus)
     [switch]$Windowed,      # im Fenster mit Rahmen statt randlosem Vollbild (VICTORY_BORDERLESS aus)
     [switch]$Conservative,  # ohne LATE_WAIT_LISTS=1024, FILL_TITLE und zwei Frames Vorlauf (falls Bildfehler/Haenger)
-    [switch]$Gemessen,      # der gemessene Stand vom 26.11., ohne die Aenderungen vom 27.11.
+    [Alias('Measured')][switch]$Gemessen,      # der gemessene Stand vom 26.11., ohne die Aenderungen vom 27.11.
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K = '',  # FSR 4.1.2 auf 3840x2160 (Series X)
-    [switch]$Flackerfix,    # VICTORY_PORT_CONSTANTS_ORDER an: kein Baum-/Lichtflackern, aber viel langsamer
+    [Alias('FlickerFix')][switch]$Flackerfix,    # VICTORY_PORT_CONSTANTS_ORDER an: kein Baum-/Lichtflackern, aber viel langsamer
     [int]$ListThreads = 0,  # Threads, die die Befehlslisten uebersetzen (0: so viele wie logische Prozessoren)
     # Aufloesung: '1080-1440' rendert intern 1920x1080 und gibt 2560x1440 aus (Standard);
     # '1440' rendert und gibt 2560x1440 aus; '4k' wie die Series X: 4K-Ausgabe, intern 2560x1440.
-    [ValidateSet('1080-1440', '1440', '4k')][string]$Aufloesung = '1080-1440',
+    [Alias('Resolution')][ValidateSet('1080-1440', '1440', '4k')][string]$Aufloesung = '1080-1440',
     # Bildrate: 30 wie die Konsole; 20 haelt jedes Bild bei 50 ms (27.11. abends: im Intro hakte damit
     # der Ton, deshalb nicht mehr Standard).
     [ValidateSet(20, 30)][int]$Fps = 30
 )
 $ErrorActionPreference = 'Stop'
+# Messages in German on a German Windows, in English elsewhere.
+$deutsch = (Get-UICulture).TwoLetterISOLanguageName -eq 'de'
+function Msg([string]$de, [string]$en) { if ($deutsch) { $de } else { $en } }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 # Einmal mit dem Diagnose-Build: liegt target\release\diag-naechster-start.txt da, nimmt dieser
 # Start target\diag\victory.exe (schreibt alle 5 s, wofuer der Arbeitsspeicher draufgeht; etwas
@@ -77,12 +90,12 @@ $diagMarker = Join-Path $root 'target\release\diag-naechster-start.txt'
 $diagOnce = $Build -eq 'release' -and (Test-Path $diagMarker) -and (Test-Path (Join-Path $root 'target\diag\victory.exe'))
 if ($diagOnce) {
     $Build = 'diag'
-    Write-Host 'Dieser Start nimmt einmal den Diagnose-Build (Speicher-Aufschluesselung im Log, etwas langsamer).' -ForegroundColor Cyan
+    Write-Host (Msg 'Dieser Start nimmt einmal den Diagnose-Build (Speicher-Aufschluesselung im Log, etwas langsamer).' 'This start uses the diagnostics build once (a memory breakdown in the log, a little slower).') -ForegroundColor Cyan
 }
 $victory = Join-Path $root "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
     $flags = if ($Build -eq 'diag') { '--profile diag -p victory --features diagnostics' } else { '--release -p victory' }
-    Write-Host "Kein $victory. Erst bauen: cargo build --locked $flags"
+    Write-Host (Msg "Kein $victory. Erst bauen: cargo build --locked $flags" "No $victory. Build it first: cargo build --locked $flags")
     return
 }
 # Die Aenderungen vom 27.11. (Kopf der Datei), ausser mit -Gemessen oder nach einem Absturz damit.
@@ -94,8 +107,8 @@ if ($Build -eq 'release' -and ($Gemessen -or (Test-Path $crashMarker)) -and (Tes
     $victory = $measured
     if (-not $Gemessen) {
         Write-Host ''
-        Write-Host 'Der letzte Start mit den Aenderungen vom 27.11. ist abgestuerzt: dieser Start nimmt den gemessenen Stand.' -ForegroundColor Yellow
-        Write-Host "  (Wieder mit den Aenderungen: $crashMarker loeschen.)" -ForegroundColor Yellow
+        Write-Host (Msg 'Der letzte Start mit den Aenderungen vom 27.11. ist abgestuerzt: dieser Start nimmt den gemessenen Stand.' 'The last start with the new changes crashed: this start takes the measured build.') -ForegroundColor Yellow
+        Write-Host (Msg "  (Wieder mit den Aenderungen: $crashMarker loeschen.)" "  (Delete $crashMarker to go back to the new changes.)") -ForegroundColor Yellow
         Write-Host ''
     }
 }
@@ -107,13 +120,22 @@ $value = { param($name) ($config | Where-Object { $_ -match "^$name\s*:" } | Sel
 $gameDir = & $value 'game_dir'
 $cacheDir = & $value 'cache_dir'
 if (-not $Exe) {
-    if (-not $gameDir -or -not (Test-Path $gameDir)) { Write-Host 'Kein Spielordner in victory.toml (game_dir). Mit -Exe angeben.'; return }
+    if (-not $gameDir -or -not (Test-Path $gameDir)) { Write-Host (Msg 'Kein Spielordner in victory.toml (game_dir). Mit -Exe angeben.' 'No game folder in victory.toml (game_dir). Pass -Exe.'); return }
     $found = Get-ChildItem $gameDir -Filter '*.exe' -File | Sort-Object Length -Descending | Select-Object -First 1
-    if (-not $found) { Write-Host "Keine .exe in $gameDir. Mit -Exe angeben."; return }
+    if (-not $found) { Write-Host (Msg "Keine .exe in $gameDir. Mit -Exe angeben." "No .exe in $gameDir. Pass -Exe."); return }
     $Exe = $found.FullName
 }
-if (-not (Test-Path $Exe)) { Write-Host "Kein $Exe."; return }
+if (-not (Test-Path $Exe)) { Write-Host (Msg "Kein $Exe." "No $Exe."); return }
 $Exe = (Resolve-Path $Exe).Path
+
+# Der PC: RAM und Grafikspeicher (der groesste Wert der Grafikkarten in der Registry; Win32_VideoController
+# kennt nur bis 4 GB).
+$ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+$vramGB = 0
+try {
+    $vramGB = [math]::Round(((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue |
+        ForEach-Object { [uint64]$_.'HardwareInformation.qwMemorySize' } | Measure-Object -Maximum).Maximum) / 1GB)
+} catch {}
 
 # Die Einstellungen von scripts\play.ps1 ...
 $settings = @{
@@ -211,8 +233,9 @@ if ($neu) {
     $settings.VICTORY_THIN_THREADS = $(if ($ListThreads -gt 0) { "$ListThreads" } else { "$([Environment]::ProcessorCount)" })
     # Volle Texturaufloesung: die Uebernahme vom 27.11. (Belobugs RX-9070-XT-Commit fuer 16-GB-Karten)
     # begrenzt Texturen sonst auf 1024 Pixel. Die 7900 XTX hat 24 GB, der Stand vor der Uebernahme
-    # kannte keine Grenze.
-    $settings.VICTORY_TEXTURE_MAX = '0'
+    # kannte keine Grenze. Nur ab 20 GB Grafikspeicher: kleinere Karten behalten die Grenze
+    # (sie fuellt sonst den Grafikspeicher; full textures from 20 GB of VRAM only).
+    if ($vramGB -ge 20) { $settings.VICTORY_TEXTURE_MAX = '0' }
     # Bei knappem RAM (unter 4 GB frei) nur 1,5 GB Kopien von Spielspeicher-Fenstern behalten.
     # 27.11. abends: Spiel + VIctory brauchen 40-44 GB bei 32 GB RAM; in 5-s-Abschnitten mit
     # Bildern ueber 100 ms las Windows 12.000 Seiten/s von der Platte, ohne solche Bilder 3.700.
@@ -233,8 +256,9 @@ $inplace = $neu -and -not (Test-Path $inplaceMarker)
 if ($inplace) {
     $settings.VICTORY_INPLACE = '1'
     # Hoechstens so viel Spielspeicher direkt (das Oeffnen haelt die Seiten im RAM): 3072 MB bei
-    # 32 GB RAM, wie in LibsMQG/hle-d3d12-amd gemessen (sonst 4096).
-    $settings.VICTORY_INPLACE_MB = '3072'
+    # 32 GB RAM, wie in LibsMQG/hle-d3d12-amd gemessen; 1536 bei 16-31 GB, 768 darunter, 4096 ab
+    # 64 GB (in-place memory sized by the RAM).
+    $settings.VICTORY_INPLACE_MB = $(if ($ramGB -ge 60) { '4096' } elseif ($ramGB -ge 30) { '3072' } elseif ($ramGB -ge 15) { '1536' } else { '768' })
 }
 # Aus LibsMQG/hle-d3d12-amd (28.11. uebernommen, dort gemessen auf 7900 XTX, 32 GB RAM):
 # - SOFT_VIEWS=copies: die Ansichten der Seiten, die das Spiel fuer die Grafikkarte umlegt
@@ -275,7 +299,7 @@ function Get-MemoryState {
     }
 }
 $mem = Get-MemoryState
-Write-Host ("Speicher: {0} GB RAM frei, {1} von {2} GB zusicherbar frei" -f $mem.FreeRamGB, $mem.FreeCommitGB, $mem.CommitGB)
+Write-Host ((Msg "Speicher: {0} GB RAM frei, {1} von {2} GB zusicherbar frei" "Memory: {0} GB RAM free, {1} of {2} GB commit free") -f $mem.FreeRamGB, $mem.FreeCommitGB, $mem.CommitGB)
 $heavy = 'Discord', 'Riot Client', 'RiotClientServices', 'EpicGamesLauncher', 'EpicWebHelper', 'steamwebhelper',
     'firefox', 'chrome', 'msedge', 'Spotify', 'Teams', 'ms-teams', 'OneDrive'
 $running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $heavy -contains $_.Name } |
@@ -284,13 +308,13 @@ $running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $heavy -co
     } | Sort-Object GB -Descending
 if ($mem.FreeCommitGB -lt 45) {
     Write-Host ''
-    Write-Host 'WARNUNG: Das Spiel braucht 35-46 GB zugesicherten Speicher.' -ForegroundColor Yellow
-    Write-Host '  Sonst vergroessert Windows die Auslagerungsdatei auf C: und lagert aus (SSD 100 %, wenige fps).' -ForegroundColor Yellow
+    Write-Host (Msg 'WARNUNG: Das Spiel braucht 35-46 GB zugesicherten Speicher.' 'WARNING: the game commits 35-46 GB of memory.') -ForegroundColor Yellow
+    Write-Host (Msg '  Sonst vergroessert Windows die Auslagerungsdatei auf C: und lagert aus (SSD 100 %, wenige fps).' '  Otherwise Windows grows the page file and pages (disk at 100 %, few fps).') -ForegroundColor Yellow
     if ($running) {
-        Write-Host '  Vorher schliessen spart:' -ForegroundColor Yellow
+        Write-Host (Msg '  Vorher schliessen spart:' '  Closing these first saves:') -ForegroundColor Yellow
         $running | ForEach-Object { Write-Host ("    {0,-20} {1} GB" -f $_.Name, $_.GB) -ForegroundColor Yellow }
     }
-    Write-Host '  Dauerhaft: scripts\set-pagefile.ps1 (Auslagerungsdatei fest auf D:, einmal als Administrator).' -ForegroundColor Yellow
+    Write-Host (Msg '  Dauerhaft: scripts\set-pagefile.ps1 (Auslagerungsdatei fest auf D:, einmal als Administrator).' '  For good: scripts\set-pagefile.ps1 (a fixed page file on a second drive, once as administrator).') -ForegroundColor Yellow
     Write-Host ''
 }
 
@@ -309,7 +333,7 @@ $profileMarker = Join-Path (Split-Path $crashMarker -Parent) 'profil-naechster-s
 $profiling = $Build -eq 'release' -and $neu -and (Test-Path $profileMarker)
 if ($profiling) {
     $settings.VICTORY_PROFILE = "150,330,4,$log.profile.txt"
-    Write-Host 'Dieser Start misst einmal, wohin die CPU-Zeit geht (2:30 bis 5:30 min, etwas langsamer).'
+    Write-Host (Msg 'Dieser Start misst einmal, wohin die CPU-Zeit geht (2:30 bis 5:30 min, etwas langsamer).' 'This start records once where the CPU time goes (2:30 to 5:30 min, a little slower).')
 }
 
 # Andere VICTORY_-Einstellungen in diesem Fenster gehen, die Pfade bleiben.
@@ -318,10 +342,10 @@ Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-O
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $env:NO_COLOR = '1'   # keine Farbcodes in der Log-Datei
 
-$mode = @($Build, $Console, "$Fps fps",$(if ($settings.VICTORY_OUTPUT) { "Ausgabe $($settings.VICTORY_OUTPUT), Renderskala $($settings.VICTORY_RENDER_SCALE)" } else { 'Ausgabe 4K' }),$(if ($NoPatches) { 'ohne Patches' } else { 'Patches' }), $(if ($NoBigHeap) { 'kleine Tabelle' } else { 'grosse Tabelle' }), $(if ($Windowed) { 'Fenster' } else { 'randloses Vollbild' }), $(if ($RayTracing) { 'RayTracing' }), $(if ($Safe) { 'Safe' }), $(if ($neu) { $('neu: RAM-Freigabe, Vorlauf-Vorrat, weniger Rueckkopien, Patch 7, ' + $settings.VICTORY_THIN_THREADS + ' Listen-Threads, volle Texturen' + $(if ($bufferNoWait) { ', Puffer ohne Warten' } else { '' })) } else { 'gemessener Stand 26.11.' })) | Where-Object { $_ }
-Write-Host ("Starte {0} ({1})" -f (Split-Path $Exe -Leaf), ($mode -join ', '))
+$mode = @($Build, $Console, "$Fps fps",$(if ($settings.VICTORY_OUTPUT) { (Msg "Ausgabe" "output") + " $($settings.VICTORY_OUTPUT), " + (Msg "Renderskala" "render scale") + " $($settings.VICTORY_RENDER_SCALE)" } else { (Msg 'Ausgabe 4K' '4K output') }),$(if ($NoPatches) { (Msg 'ohne Patches' 'no patches') } else { 'Patches' }), $(if ($NoBigHeap) { (Msg 'kleine Tabelle' 'small heap') } else { (Msg 'grosse Tabelle' 'big heap') }), $(if ($Windowed) { (Msg 'Fenster' 'windowed') } else { (Msg 'randloses Vollbild' 'borderless') }), $(if ($RayTracing) { 'RayTracing' }), $(if ($Safe) { 'Safe' }), $(if ($neu) { $((Msg 'neu: RAM-Freigabe, Vorlauf-Vorrat, weniger Rueckkopien, Patch 7, ' 'new: RAM release, prelude pool, fewer copy-backs, patch 7, ') + $settings.VICTORY_THIN_THREADS + (Msg ' Listen-Threads' ' list threads') + $(if ($settings.VICTORY_TEXTURE_MAX -eq '0') { (Msg ', volle Texturen' ', full textures') } else { '' }) + $(if ($bufferNoWait) { (Msg ', Puffer ohne Warten' ', buffers not waited for') } else { '' })) } else { (Msg 'gemessener Stand 26.11.' 'measured build') })) | Where-Object { $_ }
+Write-Host ((Msg "Starte {0} ({1})" "Starting {0} ({1})") -f (Split-Path $Exe -Leaf), ($mode -join ', '))
 Write-Host "Log: $log"
-Write-Host '(Live mitlesen in einem zweiten Fenster: Get-Content -Wait -Tail 20 <Log>)'
+Write-Host (Msg '(Live mitlesen in einem zweiten Fenster: Get-Content -Wait -Tail 20 <Log>)' '(Follow it live in a second window: Get-Content -Wait -Tail 20 <log>)')
 $started = Get-Date
 $p = Start-Process -FilePath $victory -ArgumentList @('run', "`"$Exe`"", '--console', $Console, '--execute') -WorkingDirectory $root `
     -NoNewWindow -PassThru -RedirectStandardError $log
@@ -337,12 +361,12 @@ while (-not $p.WaitForExit(10000)) {
     $gpu = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like "pid_$($p.Id)_*" })
     $shared = ($gpu | Measure-Object SharedUsage -Sum).Sum / 1GB; $dedicated = ($gpu | Measure-Object DedicatedUsage -Sum).Sum / 1GB
-    Write-Host ("{0:mm\:ss}  Spiel {1,5:N1} GB privat, {2,5:N1} GB im RAM, Grafik {6,4:N1} GB im RAM + {7,4:N1} GB Karte | RAM frei {3,5:N1} GB | zusicherbar frei {4,5:N1} GB | ausgelagert gelesen {5}/s" -f `
+    Write-Host ((Msg "{0:mm\:ss}  Spiel {1,5:N1} GB privat, {2,5:N1} GB im RAM, Grafik {6,4:N1} GB im RAM + {7,4:N1} GB Karte | RAM frei {3,5:N1} GB | zusicherbar frei {4,5:N1} GB | ausgelagert gelesen {5}/s" "{0:mm\:ss}  game {1,5:N1} GB private, {2,5:N1} GB in RAM, graphics {6,4:N1} GB in RAM + {7,4:N1} GB card | RAM free {3,5:N1} GB | commit free {4,5:N1} GB | paged in {5}/s") -f `
         ((Get-Date) - $started), ($p.PrivateMemorySize64 / 1GB), ($p.WorkingSet64 / 1GB), $m.FreeRamGB, $m.FreeCommitGB, $faults, $shared, $dedicated)
     Add-Content -Path $memLog -Encoding ascii -Value ("{0:HH:mm:ss} {1:N2} {2:N2} {3} {4} {5} {6:N2} {7:N2}" -f (Get-Date).ToUniversalTime(),
         ($p.PrivateMemorySize64 / 1GB), ($p.WorkingSet64 / 1GB), $m.FreeRamGB, $m.FreeCommitGB, $faults, $shared, $dedicated).Replace(',', '.')
     if ($Seconds -gt 0 -and ((Get-Date) - $started).TotalSeconds -ge $Seconds) {
-        Write-Host "Messzeit von $Seconds s um: beende das Spiel."
+        Write-Host (Msg "Messzeit von $Seconds s um: beende das Spiel." "$Seconds s are up: ending the game.")
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
     }
 }
@@ -356,7 +380,7 @@ if ($diagOnce -and ((Get-Date) - $started).TotalMinutes -gt 5) {
 }
 
 Write-Host ''
-Write-Host ("Beendet nach {0:hh\:mm\:ss}, Exit-Code {1}" -f ((Get-Date) - $started), $code)
+Write-Host ((Msg "Beendet nach {0:hh\:mm\:ss}, Exit-Code {1}" "Ended after {0:hh\:mm\:ss}, exit code {1}") -f ((Get-Date) - $started), $code)
 # Abgestuerzt? VIctory schreibt jeden Absturz mit der Prozessnummer in <data_dir>\<Titel>\crashes.log.
 $dataDir = & $value 'data_dir'
 $crash = if ($dataDir -and (Test-Path $dataDir)) {
@@ -366,7 +390,7 @@ $crash = if ($dataDir -and (Test-Path $dataDir)) {
 if ($crash) {
     $why = ($crash.Context.PostContext | Select-Object -First 1)
     Write-Host ''
-    Write-Host "Abgestuerzt: $why" -ForegroundColor Yellow
+    Write-Host ((Msg 'Abgestuerzt: ' 'Crashed: ') + $why) -ForegroundColor Yellow
     # Der seltene Absturz im Code des Spiels selbst (27.11. 12:34 ohne alle neuen Schalter, 20:53
     # und 21:34 mit ihnen): kein Schalter ist schuld, keiner wird weggelassen.
     $known = $why -match 'victory-image-[0-9a-f]+\.dll\+0x4e9b54a'
@@ -378,10 +402,10 @@ if ($crash) {
             "Grund: $why",
             "Solange diese Datei da ist, laesst play-tuned.ps1 $switch weg (alles andere bleibt)."
         )
-        Write-Host "  Die naechsten Starts lassen $switch weg (bis $(Split-Path $marker -Leaf) geloescht ist)." -ForegroundColor Yellow
+        Write-Host (Msg "  Die naechsten Starts lassen $switch weg (bis $(Split-Path $marker -Leaf) geloescht ist)." "  The next starts leave $switch out (until $(Split-Path $marker -Leaf) is deleted).") -ForegroundColor Yellow
     }
     if ($known) {
-        Write-Host '  Bekannter seltener Absturz im Spiel selbst (title+0x4e9b54a): nichts wird abgeschaltet.' -ForegroundColor Yellow
+        Write-Host (Msg '  Bekannter seltener Absturz im Spiel selbst (title+0x4e9b54a): nichts wird abgeschaltet.' '  The known rare crash in the game itself (title+0x4e9b54a): nothing is turned off.') -ForegroundColor Yellow
     } elseif ($softViews -and $Build -eq 'release') {
         & $note $softMarker 'VICTORY_SOFT_VIEWS'
     } elseif ($portBuffers -and $Build -eq 'release') {
@@ -393,7 +417,7 @@ if ($crash) {
             "Grund: $why",
             'Solange diese Datei da ist, laesst play-tuned.ps1 VICTORY_INPLACE weg (alles andere bleibt).'
         )
-        Write-Host '  Die naechsten Starts lassen nur VICTORY_INPLACE weg (bis ohne-inplace.txt geloescht ist).' -ForegroundColor Yellow
+        Write-Host (Msg '  Die naechsten Starts lassen nur VICTORY_INPLACE weg (bis ohne-inplace.txt geloescht ist).' '  The next starts leave VICTORY_INPLACE out (until ohne-inplace.txt is deleted).') -ForegroundColor Yellow
     } elseif ($bufferNoWait -and $Build -eq 'release') {
         Set-Content -Path $bufferMarker -Encoding utf8 -Value @(
             "Abgestuerzt am $(Get-Date -Format 'dd.MM.yyyy HH:mm') nach $([int]((Get-Date) - $started).TotalMinutes) min, mit VICTORY_BUFFER_NO_WAIT=1.",
@@ -401,7 +425,7 @@ if ($crash) {
             "Grund: $why",
             'Solange diese Datei da ist, laesst play-tuned.ps1 VICTORY_BUFFER_NO_WAIT weg (alles andere bleibt).'
         )
-        Write-Host '  Die naechsten Starts lassen nur VICTORY_BUFFER_NO_WAIT weg (bis ohne-pufferwarten.txt geloescht ist).' -ForegroundColor Yellow
+        Write-Host (Msg '  Die naechsten Starts lassen nur VICTORY_BUFFER_NO_WAIT weg (bis ohne-pufferwarten.txt geloescht ist).' '  The next starts leave VICTORY_BUFFER_NO_WAIT out (until ohne-pufferwarten.txt is deleted).') -ForegroundColor Yellow
     } elseif ($neu -and $Build -eq 'release' -and (Test-Path $measured)) {
         Set-Content -Path $crashMarker -Encoding utf8 -Value @(
             "Abgestuerzt am $(Get-Date -Format 'dd.MM.yyyy HH:mm') nach $([int]((Get-Date) - $started).TotalMinutes) min, mit den Aenderungen vom 27.11.",
@@ -409,18 +433,18 @@ if ($crash) {
             "Grund: $why",
             'Solange diese Datei da ist, nimmt play-tuned.ps1 den gemessenen Stand (victory-gemessen.exe).'
         )
-        Write-Host '  Die naechsten Starts nehmen den gemessenen Stand vom 26.11. (bis neu-abgestuerzt.txt geloescht ist).' -ForegroundColor Yellow
+        Write-Host (Msg '  Die naechsten Starts nehmen den gemessenen Stand vom 26.11. (bis neu-abgestuerzt.txt geloescht ist).' '  The next starts take the measured build (until neu-abgestuerzt.txt is deleted).') -ForegroundColor Yellow
     }
 }
 if (Test-Path $log) {
     $errors = Select-String -Path $log -Pattern ' ERROR ' -SimpleMatch | Select-Object -Last 5
-    if ($errors) { Write-Host 'Letzte Fehler im Log:'; $errors | ForEach-Object { Write-Host ('  ' + $_.Line.Substring(0, [math]::Min(300, $_.Line.Length))) } }
-    if ($code -ne 0) { Write-Host 'Ende des Logs:'; Get-Content $log -Tail 15 | ForEach-Object { Write-Host ('  ' + $_) } }
+    if ($errors) { Write-Host (Msg 'Letzte Fehler im Log:' 'Last errors in the log:'); $errors | ForEach-Object { Write-Host ('  ' + $_.Line.Substring(0, [math]::Min(300, $_.Line.Length))) } }
+    if ($code -ne 0) { Write-Host (Msg 'Ende des Logs:' 'End of the log:'); Get-Content $log -Tail 15 | ForEach-Object { Write-Host ('  ' + $_) } }
 }
 
 if (-not $NoWarm) {
     Write-Host ''
-    Write-Host 'Bereite die benutzten Pipelines fuer den naechsten Start vor (victory warm --used, Strg+C bricht ab) ...'
+    Write-Host (Msg 'Bereite die benutzten Pipelines fuer den naechsten Start vor (victory warm --used, Strg+C bricht ab) ...' 'Making the pipelines used for the next start (victory warm --used, Ctrl+C stops it) ...')
     Push-Location $root
     try { & $victory warm --used } finally { Pop-Location }
 }

@@ -130,32 +130,45 @@ copy victory.example.toml victory.toml      # then set your paths, outside this 
 cargo build --locked --release -p victory
 ```
 
-Before the first run (both can be stopped and go on later):
+In `victory.toml`, `game_dir` is the folder of your copy of the game
+(the one with its `.exe`); the cache, data and log folders can be anywhere
+with room (the shader and pipeline caches grow to tens of GB).
+
+Before the first run, and after every new build or graphics driver:
 
 ```powershell
-target\release\victory.exe shaders <your game folder>   # every shader translated, a few minutes
-target\release\victory.exe warm                         # every pipeline the title ever made, up to an hour the first time
+scripts\prepare.ps1      # every shader translated (minutes), every known pipeline built (up to an hour the first time)
 ```
 
-Then play with the tuned launcher:
+It translates with the same switches the launcher plays with (renderer patch 5
+changes the translation), so run it rather than `victory shaders` alone. It can
+be stopped and goes on where it was.
+
+Then play: double-click `Play-qekz.cmd`, or
 
 ```powershell
 scripts\play-tuned.ps1
 ```
 
-Its options (the comments in the script are in German):
+The launcher fits itself to the PC: one list translator per logical processor,
+full textures only with 20 GB of VRAM or more (smaller cards keep upstream's
+1024-pixel cap), in-place memory sized by the RAM. Its messages follow the
+system language (German or English); the notes inside the script are in German.
+Its options:
 
 | Option | What it does |
 |---|---|
-| `-Aufloesung 1080-1440` | Default: drawn at 1920×1080, output 2560×1440 |
-| `-Aufloesung 1440` | Drawn and output at 2560×1440 |
-| `-Aufloesung 4k` | 4K output drawn at 2560×1440, as the Series X does |
+| `-Resolution 1080-1440` | Default: drawn at 1920×1080, output 2560×1440 |
+| `-Resolution 1440` | Drawn and output at 2560×1440 |
+| `-Resolution 4k` | 4K output drawn at 2560×1440, as the Series X does |
 | `-Fps 20` | Every frame held at 50 ms (the title's audio stuttered in the intro with it) |
 | `-ListThreads <n>` | Threads that translate list calls (default: logical processors) |
 | `-RayTracing` | The title's ray-traced indirect light |
-| `-Flackerfix` | The upstream indirect-draw flicker fix (much slower here) |
+| `-FlickerFix` | The upstream indirect-draw flicker fix (much slower here) |
+| `-Conservative` | Without the relaxed waits (`LATE_WAIT_LISTS`, `FILL_TITLE`) if the picture or the game misbehaves |
+| `-Console series-s` | The Series S profile |
 | `-Fsr4K quality\|balanced\|performance` | AMD FSR 4.1.2 to 4K (needs `amd_fidelityfx_upscaler_dx12.dll`) |
-| `-Gemessen` | The last measured build (`target\release\victory-gemessen.exe`), if you keep one |
+| `-Measured` | A build you keep as `target\release\victory-gemessen.exe` (also taken after a crash of the new switches, if it exists) |
 | `-More @{VICTORY_X='y'}` | Any other switch |
 
 If a start with the newest switches crashes, the launcher drops them one at a
@@ -163,7 +176,13 @@ time on the next starts (it writes a marker file next to the build and says
 which). A marker `target\release\profil-naechster-start.txt` makes the next
 start record a CPU profile (`scripts\profile-report.ps1` reads it), and
 `target\release\diag-naechster-start.txt` makes it use the diagnostics build
-once (a memory breakdown every 5 s). `scripts\frame-stats.ps1` summarises a log.
+once (a memory breakdown every 5 s; build it with
+`cargo build --locked --profile diag -p victory --features diagnostics`).
+`scripts\frame-stats.ps1` summarises the newest log. Logs go to
+`<cache_dir>\..\logs`, the last ten are kept, each with a `.mem.txt` of the
+memory every 10 s.
+
+What changed when: [CHANGELOG.md](CHANGELOG.md).
 
 On a 32 GB PC, a fixed page file on a second drive helps
 (`scripts\set-pagefile.ps1`, as administrator).

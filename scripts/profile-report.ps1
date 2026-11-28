@@ -1,7 +1,7 @@
-# Wertet eine Datei von VICTORY_PROFILE=<von>,<bis>,<ms>,<datei> aus: welche Funktionen die
+﻿# Wertet eine Datei von VICTORY_PROFILE=<von>,<bis>,<ms>,<datei> aus: welche Funktionen die
 # Threads mit dem Namen -Threads (Anfang des Namens; leer: alle) belegen, selbst (oberster
 # Rahmen) und mit allem, was sie aufrufen. Die Namen kommen aus target\<Build>\victory.pdb.
-#   scripts\profile-report.ps1 D:\victory-data\logs\profile.txt -Threads victory-list
+#   scripts\profile-report.ps1 <log folder>\run-....log.profile.txt -Threads victory-list
 param(
     [Parameter(Mandatory)][string]$Path,
     [string]$Threads = '',

@@ -1,7 +1,7 @@
-# Wo die Threads mit dem Namen -Threads warten: fuer jede Stichprobe, deren oberster Rahmen in
+﻿# Wo die Threads mit dem Namen -Threads warten: fuer jede Stichprobe, deren oberster Rahmen in
 # Windows liegt (ntdll, KERNELBASE, ...), die ersten eigenen Funktionen darunter (bis -Depth),
 # zusammengezaehlt. Die Datei ist die von VICTORY_PROFILE.
-#   scripts\profile-waits.ps1 D:\victory-data\logs\profile.txt -Threads victory-submit
+#   scripts\profile-waits.ps1 <log folder>\run-....log.profile.txt -Threads victory-submit
 param(
     [Parameter(Mandatory)][string]$Path,
     [string]$Threads = 'victory-submit',

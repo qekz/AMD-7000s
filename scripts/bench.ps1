@@ -8,7 +8,8 @@ param(
     [switch]$RayTracing,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x'
 )
-$dir = Join-Path 'D:\victory-data\logs' ("bench-{0:yyyy-MM-dd_HH-mm}" -f (Get-Date))
+. (Join-Path $PSScriptRoot 'logdir.ps1')
+$dir = Join-Path (Get-VictoryLogDir) ("bench-{0:yyyy-MM-dd_HH-mm}" -f (Get-Date))
 New-Item -ItemType Directory -Force $dir | Out-Null
 foreach ($name in ($Configs.Keys | Sort-Object)) {
     $log = Join-Path $dir "$name.log"

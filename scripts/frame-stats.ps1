@@ -1,10 +1,11 @@
 # Wertet ein Log von play-tuned.ps1 aus: Bildzeiten in der Welt (Menues und Ladebildschirme,
 # in denen fast nichts vorbereitet wird, zaehlen nicht), Median und schlechteste 10 %.
-#   scripts\frame-stats.ps1 D:\victory-data\logs\run-....log
-#   scripts\frame-stats.ps1                      (das neueste Log)
+#   scripts\frame-stats.ps1 <log folder>\run-....log
+#   scripts\frame-stats.ps1                      (das neueste Log / the newest log)
 param([string]$Path = '', [int]$SkipWorld = 4)
 if (-not $Path) {
-    $Path = (Get-ChildItem 'D:\victory-data\logs' -Filter '*.log' | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+    . (Join-Path $PSScriptRoot 'logdir.ps1')
+    $Path = (Get-ChildItem (Get-VictoryLogDir) -Filter '*.log' | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
 }
 $rows = foreach ($line in [System.IO.File]::ReadLines($Path)) {
     if ($line -match '([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) preparing: copies ([\d.]+) ms ([\d.]+) MB, textures ([\d.]+) ms ([\d.]+) MB; ([\d.]+) on the GPU; ([\d.]+) copying back') {

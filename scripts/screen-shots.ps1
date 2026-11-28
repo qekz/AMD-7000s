@@ -1,6 +1,6 @@
-# Bildschirmfotos des ganzen Hauptbildschirms waehrend eines Laufs: wartet auf victory.exe,
+﻿# Bildschirmfotos des ganzen Hauptbildschirms waehrend eines Laufs: wartet auf victory.exe,
 # dann nach jeder Zeit in -At (Sekunden ab Start) ein PNG in -Folder.
-#   scripts\screen-shots.ps1 -Folder D:\victory-data\shots\a -At 120,170
+#   scripts\screen-shots.ps1 -Folder <folder> -At 120,170
 param([Parameter(Mandatory)][string]$Folder, [int[]]$At = @(120, 170))
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 New-Item -ItemType Directory -Force $Folder | Out-Null
