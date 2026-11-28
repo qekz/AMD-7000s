@@ -4,7 +4,7 @@
 #   scripts\play-tuned.ps1 -Resolution 1440      drawn and output at 2560x1440 (also: 4k)
 #   scripts\play-tuned.ps1 -RayTracing           the title's ray-traced light (much slower)
 #   scripts\play-tuned.ps1 -Safe / -NoPatches    leave out the newest ways / the renderer patches
-#   scripts\play-tuned.ps1 -More @{VICTORY_X='y'}   any other switch
+#   scripts\play-tuned.ps1 -More @{VICTORY_PANEL='1'}   any other switch
 # Settings follow the PC: full textures from 20 GB of VRAM, in-place memory by the RAM size,
 # one list translator per logical processor. Before the first start: scripts\prepare.ps1.
 #

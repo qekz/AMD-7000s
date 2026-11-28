@@ -169,7 +169,7 @@ Its options:
 | `-Console series-s` | The Series S profile |
 | `-Fsr4K quality\|balanced\|performance` | AMD FSR 4.1.2 to 4K (needs `amd_fidelityfx_upscaler_dx12.dll`) |
 | `-Measured` | A build you keep as `target\release\victory-gemessen.exe` (also taken after a crash of the new switches, if it exists) |
-| `-More @{VICTORY_X='y'}` | Any other switch |
+| `-More @{VICTORY_PANEL='1'}` | Any other switch |
 
 If a start with the newest switches crashes, the launcher drops them one at a
 time on the next starts (it writes a marker file next to the build and says
